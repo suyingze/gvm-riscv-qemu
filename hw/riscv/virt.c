@@ -58,6 +58,7 @@
 #include "qapi/qapi-visit-common.h"
 #include "hw/virtio/virtio-iommu.h"
 #include "hw/uefi/var-service-api.h"
+#include "interrupt-router.h"
 
 /* KVM AIA only supports APLIC MSI. APLIC Wired is always emulated by QEMU. */
 static bool virt_use_kvm_aia_aplic_imsic(RISCVVirtAIAType aia_type)
@@ -1533,6 +1534,40 @@ static void virt_machine_init(MachineState *machine)
     DeviceState *mmio_irqchip, *virtio_irqchip, *pcie_irqchip;
     int i, base_hartid, hart_count;
     int socket_count = riscv_socket_count(machine);
+
+    /*
+     * A distributed VM exposes all harts with -smp, but each QEMU process
+     * runs only its -local-cpu slice.  Enable kernel DSM before RAM memslots
+     * are installed so their HVA/GFN mappings can be registered as created.
+     */
+    if (machine->local_cpus != machine->smp.cpus && !machine->shm_path) {
+        struct kvm_dsm_params params = { 0 };
+        char **cluster_iplist;
+        int ret;
+
+        if (!kvm_enabled()) {
+            error_report("RISC-V DSM requires KVM acceleration");
+            exit(EXIT_FAILURE);
+        }
+        if (!kvm_check_extension(kvm_state, KVM_CAP_RISCV_DSM)) {
+            error_report("RISC-V KVM does not advertise DSM support");
+            exit(EXIT_FAILURE);
+        }
+
+        params.dsm_id = machine->local_cpu_start_index /
+                        machine->local_cpus;
+        cluster_iplist = get_cluster_iplist(&params.cluster_iplist_len);
+        params.cluster_iplist = (uintptr_t)cluster_iplist;
+
+        ret = kvm_vm_ioctl(kvm_state, KVM_DSM_ENABLE, &params);
+        if (ret < 0) {
+            error_report("failed to enable RISC-V kernel DSM: %s",
+                         strerror(-ret));
+            exit(EXIT_FAILURE);
+        }
+        info_report("RISC-V KVM DSM node %u enabled (%u nodes)",
+                    params.dsm_id, params.cluster_iplist_len);
+    }
 
     s->memmap = virt_memmap;
 

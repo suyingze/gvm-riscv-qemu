@@ -75,6 +75,13 @@ static void *kvm_vcpu_thread_fn(void *arg)
             }
         }
         qemu_mutex_unlock_remote();
+
+        /*
+         * Match the BQL state used by the normal vCPU path before running
+         * common vCPU teardown.  The old remote path reached the final
+         * bql_unlock() without reacquiring it and aborted during shutdown.
+         */
+        bql_lock();
     }
 
     kvm_destroy_vcpu(cpu);

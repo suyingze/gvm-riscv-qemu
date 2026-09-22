@@ -42,6 +42,39 @@
 #include "system/xen.h"
 #include "system/kvm.h"
 #include "linux-headers/linux/kvm.h"
+
+static bool gvm_dsm_active(void)
+{
+    MachineState *ms = MACHINE(qdev_get_machine());
+
+    return kvm_enabled() && ms && ms->local_cpus != ms->smp.cpus &&
+           !ms->shm_path;
+}
+
+int address_space_dsm_memcpy_cached(bool is_write, void *host_virt_addr,
+                                    void *buffer, hwaddr len)
+{
+    struct kvm_dsm_memcpy cpy;
+
+    if (!host_virt_addr || !buffer || !len) {
+        return 0;
+    }
+    if (!gvm_dsm_active()) {
+        if (is_write) {
+            memmove(host_virt_addr, buffer, len);
+        } else {
+            memmove(buffer, host_virt_addr, len);
+        }
+        return 0;
+    }
+
+    cpy.write = is_write;
+    cpy.host_virt_addr = (uintptr_t)host_virt_addr;
+    cpy.userspace_addr = (uintptr_t)buffer;
+    cpy.length = len;
+    return kvm_vm_ioctl(kvm_state, KVM_DSM_MEMCPY, &cpy);
+}
+
 #include "system/tcg.h"
 #include "system/qtest.h"
 #include "qemu/timer.h"
@@ -3015,27 +3048,25 @@ static MemTxResult flatview_write_continue_step(MemTxAttrs attrs,
         uint8_t *ram_ptr = qemu_ram_ptr_length(mr->ram_block, mr_addr, l,
                                                false, true);
 
-#if 0
-        /* DSM memcpy path disabled on the share-memory branch. */
         int ret;
         MachineState *ms = MACHINE(qdev_get_machine());
         if (kvm_enabled() && ms->local_cpus != ms->smp.cpus && !ms->shm_path) {
-                struct kvm_dsm_memcpy cpy = {
-                    .write = true,
-                    .host_virt_addr = (__u64)ram_ptr,
-                    .userspace_addr = (__u64)buf,
-                    .length = *l,
-                };
-                ret = kvm_vm_ioctl(kvm_state, KVM_DSM_MEMCPY, &cpy);
-                if (ret < 0) {
-                    fprintf(stderr, "KVM_DSM_MEMCPY failed %d\n", ret);
-                }
+            struct kvm_dsm_memcpy cpy = {
+                .write = true,
+                .host_virt_addr = (uintptr_t)ram_ptr,
+                .userspace_addr = (uintptr_t)buf,
+                .length = *l,
+            };
+
+            ret = kvm_vm_ioctl(kvm_state, KVM_DSM_MEMCPY, &cpy);
+            if (ret < 0) {
+                error_report("KVM_DSM_MEMCPY write failed: %s",
+                             strerror(-ret));
+                return MEMTX_ERROR;
             }
-            else
-#endif
-            {
-                memmove(ram_ptr, buf, *l);
-            }
+        } else {
+            memmove(ram_ptr, buf, *l);
+        }
         invalidate_and_set_dirty(mr, mr_addr, *l);
 
         return MEMTX_OK;
@@ -3128,27 +3159,25 @@ static MemTxResult flatview_read_continue_step(MemTxAttrs attrs, uint8_t *buf,
         uint8_t *ram_ptr = qemu_ram_ptr_length(mr->ram_block, mr_addr, l,
                                                false, false);
 
-#if 0
-        /* DSM memcpy path disabled on the share-memory branch. */
         MachineState *ms = MACHINE(qdev_get_machine());
         if (kvm_enabled() && ms->local_cpus != ms->smp.cpus && !ms->shm_path) {
-                int ret;
-                struct kvm_dsm_memcpy cpy = {
-                    .write = false,
-                    .host_virt_addr = (__u64)ram_ptr,
-                    .userspace_addr = (__u64)buf,
-                    .length = *l,
-                };
-                ret = kvm_vm_ioctl(kvm_state, KVM_DSM_MEMCPY, &cpy);
-                if (ret < 0) {
-                    fprintf(stderr, "KVM_DSM_MEMCPY failed %d\n", ret);
-                }
+            struct kvm_dsm_memcpy cpy = {
+                .write = false,
+                .host_virt_addr = (uintptr_t)ram_ptr,
+                .userspace_addr = (uintptr_t)buf,
+                .length = *l,
+            };
+            int ret;
+
+            ret = kvm_vm_ioctl(kvm_state, KVM_DSM_MEMCPY, &cpy);
+            if (ret < 0) {
+                error_report("KVM_DSM_MEMCPY read failed: %s",
+                             strerror(-ret));
+                return MEMTX_ERROR;
             }
-            else
-#endif
-            {
-                memcpy(buf, ram_ptr, *l);
-            }
+        } else {
+            memcpy(buf, ram_ptr, *l);
+        }
 
         return MEMTX_OK;
     }
@@ -3546,6 +3575,38 @@ void *address_space_map(AddressSpace *as,
         if (!is_write) {
             flatview_read(fv, addr, attrs,
                           bounce->buffer, l);
+        }
+
+        *plen = l;
+        return bounce->buffer;
+    }
+
+    /*
+     * DSM cannot expose QEMU RAM directly to asynchronous device DMA:
+     * the other node may own or invalidate the page while the device uses it.
+     * Reuse QEMU 10.1 multi-bounce buffers and move data through the DSM-aware
+     * flatview read/write path at map/unmap time.  This favors correctness over
+     * pinning performance for the minimal TCP DSM implementation.
+     */
+    if (gvm_dsm_active() && dsm_pin) {
+        BounceBuffer *bounce = g_malloc0(l + sizeof(BounceBuffer));
+
+        /*
+         * QEMU's generic bounce pool is capped at 4 KiB by default.  A
+         * virtio request commonly maps several device-write descriptors at
+         * once, so applying that global cap to DSM makes the second mapping
+         * fail.  ARM GVM uses an independent allocation for every DSM map;
+         * account these buffers for normal unmap handling, but do not impose
+         * the generic pool limit.
+         */
+        qatomic_add(&as->bounce_buffer_size, l);
+        bounce->magic = BOUNCE_BUFFER_MAGIC;
+        memory_region_ref(mr);
+        bounce->mr = mr;
+        bounce->addr = addr;
+        bounce->len = l;
+        if (!is_write) {
+            flatview_read(fv, addr, attrs, bounce->buffer, l);
         }
 
         *plen = l;

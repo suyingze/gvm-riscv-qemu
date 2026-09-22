@@ -30,7 +30,14 @@ static inline uint16_t ADDRESS_SPACE_LD_CACHED(uw)(MemoryRegionCache *cache,
     assert(addr < cache->len && 2 <= cache->len - addr);
     fuzz_dma_read_cb(cache->xlat + addr, 2, cache->mrs.mr);
     if (likely(cache->ptr)) {
-        return LD_P(uw)(cache->ptr + addr);
+        uint8_t *gvm_dsm_ptr = cache->ptr + addr;
+        uint8_t gvm_dsm_buf[2];
+        uint16_t val;
+
+        address_space_dsm_memcpy_cached(false, gvm_dsm_ptr,
+                                        gvm_dsm_buf, sizeof(gvm_dsm_buf));
+        val = LD_P(uw)(gvm_dsm_buf);
+        return val;
     } else {
         return ADDRESS_SPACE_LD_CACHED_SLOW(uw)(cache, addr, attrs, result);
     }
@@ -42,7 +49,14 @@ static inline uint32_t ADDRESS_SPACE_LD_CACHED(l)(MemoryRegionCache *cache,
     assert(addr < cache->len && 4 <= cache->len - addr);
     fuzz_dma_read_cb(cache->xlat + addr, 4, cache->mrs.mr);
     if (likely(cache->ptr)) {
-        return LD_P(l)(cache->ptr + addr);
+        uint8_t *gvm_dsm_ptr = cache->ptr + addr;
+        uint8_t gvm_dsm_buf[4];
+        uint32_t val;
+
+        address_space_dsm_memcpy_cached(false, gvm_dsm_ptr,
+                                        gvm_dsm_buf, sizeof(gvm_dsm_buf));
+        val = LD_P(l)(gvm_dsm_buf);
+        return val;
     } else {
         return ADDRESS_SPACE_LD_CACHED_SLOW(l)(cache, addr, attrs, result);
     }
@@ -54,7 +68,14 @@ static inline uint64_t ADDRESS_SPACE_LD_CACHED(q)(MemoryRegionCache *cache,
     assert(addr < cache->len && 8 <= cache->len - addr);
     fuzz_dma_read_cb(cache->xlat + addr, 8, cache->mrs.mr);
     if (likely(cache->ptr)) {
-        return LD_P(q)(cache->ptr + addr);
+        uint8_t *gvm_dsm_ptr = cache->ptr + addr;
+        uint8_t gvm_dsm_buf[8];
+        uint64_t val;
+
+        address_space_dsm_memcpy_cached(false, gvm_dsm_ptr,
+                                        gvm_dsm_buf, sizeof(gvm_dsm_buf));
+        val = LD_P(q)(gvm_dsm_buf);
+        return val;
     } else {
         return ADDRESS_SPACE_LD_CACHED_SLOW(q)(cache, addr, attrs, result);
     }
@@ -76,7 +97,12 @@ static inline void ADDRESS_SPACE_ST_CACHED(w)(MemoryRegionCache *cache,
 {
     assert(addr < cache->len && 2 <= cache->len - addr);
     if (likely(cache->ptr)) {
-        ST_P(w)(cache->ptr + addr, val);
+        uint8_t *gvm_dsm_ptr = cache->ptr + addr;
+        uint8_t gvm_dsm_buf[2];
+
+        ST_P(w)(gvm_dsm_buf, val);
+        address_space_dsm_memcpy_cached(true, gvm_dsm_ptr,
+                                        gvm_dsm_buf, sizeof(gvm_dsm_buf));
     } else {
         ADDRESS_SPACE_ST_CACHED_SLOW(w)(cache, addr, val, attrs, result);
     }
@@ -87,7 +113,12 @@ static inline void ADDRESS_SPACE_ST_CACHED(l)(MemoryRegionCache *cache,
 {
     assert(addr < cache->len && 4 <= cache->len - addr);
     if (likely(cache->ptr)) {
-        ST_P(l)(cache->ptr + addr, val);
+        uint8_t *gvm_dsm_ptr = cache->ptr + addr;
+        uint8_t gvm_dsm_buf[4];
+
+        ST_P(l)(gvm_dsm_buf, val);
+        address_space_dsm_memcpy_cached(true, gvm_dsm_ptr,
+                                        gvm_dsm_buf, sizeof(gvm_dsm_buf));
     } else {
         ADDRESS_SPACE_ST_CACHED_SLOW(l)(cache, addr, val, attrs, result);
     }
@@ -98,7 +129,12 @@ static inline void ADDRESS_SPACE_ST_CACHED(q)(MemoryRegionCache *cache,
 {
     assert(addr < cache->len && 8 <= cache->len - addr);
     if (likely(cache->ptr)) {
-        ST_P(q)(cache->ptr + addr, val);
+        uint8_t *gvm_dsm_ptr = cache->ptr + addr;
+        uint8_t gvm_dsm_buf[8];
+
+        ST_P(q)(gvm_dsm_buf, val);
+        address_space_dsm_memcpy_cached(true, gvm_dsm_ptr,
+                                        gvm_dsm_buf, sizeof(gvm_dsm_buf));
     } else {
         ADDRESS_SPACE_ST_CACHED_SLOW(q)(cache, addr, val, attrs, result);
     }

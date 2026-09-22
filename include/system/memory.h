@@ -2896,13 +2896,20 @@ struct MemoryRegionCache {
 #define ARG1_DECL    MemoryRegionCache *cache
 #include "exec/memory_ldst.h.inc"
 
+int address_space_dsm_memcpy_cached(bool is_write, void *host_virt_addr,
+                                    void *buffer, hwaddr len);
+
 /* Inline fast path for direct RAM access.  */
 static inline uint8_t address_space_ldub_cached(MemoryRegionCache *cache,
     hwaddr addr, MemTxAttrs attrs, MemTxResult *result)
 {
     assert(addr < cache->len);
     if (likely(cache->ptr)) {
-        return ldub_p(cache->ptr + addr);
+        uint8_t *gvm_dsm_ptr = cache->ptr + addr;
+        uint8_t val;
+
+        address_space_dsm_memcpy_cached(false, gvm_dsm_ptr, &val, 1);
+        return val;
     } else {
         return address_space_ldub_cached_slow(cache, addr, attrs, result);
     }
@@ -2913,7 +2920,9 @@ static inline void address_space_stb_cached(MemoryRegionCache *cache,
 {
     assert(addr < cache->len);
     if (likely(cache->ptr)) {
-        stb_p(cache->ptr + addr, val);
+        uint8_t *gvm_dsm_ptr = cache->ptr + addr;
+
+        address_space_dsm_memcpy_cached(true, gvm_dsm_ptr, &val, 1);
     } else {
         address_space_stb_cached_slow(cache, addr, val, attrs, result);
     }
@@ -3215,7 +3224,9 @@ address_space_read_cached(MemoryRegionCache *cache, hwaddr addr,
     assert(addr < cache->len && len <= cache->len - addr);
     fuzz_dma_read_cb(cache->xlat + addr, len, cache->mrs.mr);
     if (likely(cache->ptr)) {
-        memcpy(buf, cache->ptr + addr, len);
+        void *gvm_dsm_ptr = cache->ptr + addr;
+
+        address_space_dsm_memcpy_cached(false, gvm_dsm_ptr, buf, len);
         return MEMTX_OK;
     } else {
         return address_space_read_cached_slow(cache, addr, buf, len);
@@ -3236,7 +3247,10 @@ address_space_write_cached(MemoryRegionCache *cache, hwaddr addr,
 {
     assert(addr < cache->len && len <= cache->len - addr);
     if (likely(cache->ptr)) {
-        memcpy(cache->ptr + addr, buf, len);
+        void *gvm_dsm_ptr = cache->ptr + addr;
+
+        address_space_dsm_memcpy_cached(true, gvm_dsm_ptr,
+                                        (void *)buf, len);
         return MEMTX_OK;
     } else {
         return address_space_write_cached_slow(cache, addr, buf, len);

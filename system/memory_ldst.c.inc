@@ -25,6 +25,7 @@ static inline uint32_t glue(address_space_ldl_internal, SUFFIX)(ARG1_DECL,
     enum device_endian endian)
 {
     uint8_t *ptr;
+    uint8_t dsm_buf[4];
     uint64_t val;
     MemoryRegion *mr;
     hwaddr l = 4;
@@ -44,15 +45,17 @@ static inline uint32_t glue(address_space_ldl_internal, SUFFIX)(ARG1_DECL,
         /* RAM case */
         fuzz_dma_read_cb(addr, 4, mr);
         ptr = qemu_map_ram_ptr(mr->ram_block, addr1);
+        address_space_dsm_memcpy_cached(false, ptr, dsm_buf,
+                                        sizeof(dsm_buf));
         switch (endian) {
         case DEVICE_LITTLE_ENDIAN:
-            val = ldl_le_p(ptr);
+            val = ldl_le_p(dsm_buf);
             break;
         case DEVICE_BIG_ENDIAN:
-            val = ldl_be_p(ptr);
+            val = ldl_be_p(dsm_buf);
             break;
         default:
-            val = ldl_p(ptr);
+            val = ldl_p(dsm_buf);
             break;
         }
         r = MEMTX_OK;
@@ -94,6 +97,7 @@ static inline uint64_t glue(address_space_ldq_internal, SUFFIX)(ARG1_DECL,
     enum device_endian endian)
 {
     uint8_t *ptr;
+    uint8_t dsm_buf[8];
     uint64_t val;
     MemoryRegion *mr;
     hwaddr l = 8;
@@ -113,15 +117,17 @@ static inline uint64_t glue(address_space_ldq_internal, SUFFIX)(ARG1_DECL,
         /* RAM case */
         fuzz_dma_read_cb(addr, 8, mr);
         ptr = qemu_map_ram_ptr(mr->ram_block, addr1);
+        address_space_dsm_memcpy_cached(false, ptr, dsm_buf,
+                                        sizeof(dsm_buf));
         switch (endian) {
         case DEVICE_LITTLE_ENDIAN:
-            val = ldq_le_p(ptr);
+            val = ldq_le_p(dsm_buf);
             break;
         case DEVICE_BIG_ENDIAN:
-            val = ldq_be_p(ptr);
+            val = ldq_be_p(dsm_buf);
             break;
         default:
-            val = ldq_p(ptr);
+            val = ldq_p(dsm_buf);
             break;
         }
         r = MEMTX_OK;
@@ -161,6 +167,7 @@ uint8_t glue(address_space_ldub, SUFFIX)(ARG1_DECL,
     hwaddr addr, MemTxAttrs attrs, MemTxResult *result)
 {
     uint8_t *ptr;
+    uint8_t dsm_buf;
     uint64_t val;
     MemoryRegion *mr;
     hwaddr l = 1;
@@ -179,7 +186,9 @@ uint8_t glue(address_space_ldub, SUFFIX)(ARG1_DECL,
         /* RAM case */
         fuzz_dma_read_cb(addr, 1, mr);
         ptr = qemu_map_ram_ptr(mr->ram_block, addr1);
-        val = ldub_p(ptr);
+        address_space_dsm_memcpy_cached(false, ptr, &dsm_buf,
+                                        sizeof(dsm_buf));
+        val = ldub_p(&dsm_buf);
         r = MEMTX_OK;
     }
     if (result) {
@@ -198,6 +207,7 @@ static inline uint16_t glue(address_space_lduw_internal, SUFFIX)(ARG1_DECL,
     enum device_endian endian)
 {
     uint8_t *ptr;
+    uint8_t dsm_buf[2];
     uint64_t val;
     MemoryRegion *mr;
     hwaddr l = 2;
@@ -217,15 +227,17 @@ static inline uint16_t glue(address_space_lduw_internal, SUFFIX)(ARG1_DECL,
         /* RAM case */
         fuzz_dma_read_cb(addr, 2, mr);
         ptr = qemu_map_ram_ptr(mr->ram_block, addr1);
+        address_space_dsm_memcpy_cached(false, ptr, dsm_buf,
+                                        sizeof(dsm_buf));
         switch (endian) {
         case DEVICE_LITTLE_ENDIAN:
-            val = lduw_le_p(ptr);
+            val = lduw_le_p(dsm_buf);
             break;
         case DEVICE_BIG_ENDIAN:
-            val = lduw_be_p(ptr);
+            val = lduw_be_p(dsm_buf);
             break;
         default:
-            val = lduw_p(ptr);
+            val = lduw_p(dsm_buf);
             break;
         }
         r = MEMTX_OK;
@@ -268,6 +280,7 @@ void glue(address_space_stl_notdirty, SUFFIX)(ARG1_DECL,
     hwaddr addr, uint32_t val, MemTxAttrs attrs, MemTxResult *result)
 {
     uint8_t *ptr;
+    uint8_t dsm_buf[4];
     MemoryRegion *mr;
     hwaddr l = 4;
     hwaddr addr1;
@@ -283,7 +296,9 @@ void glue(address_space_stl_notdirty, SUFFIX)(ARG1_DECL,
         r = memory_region_dispatch_write(mr, addr1, val, MO_32, attrs);
     } else {
         ptr = qemu_map_ram_ptr(mr->ram_block, addr1);
-        stl_p(ptr, val);
+        stl_p(dsm_buf, val);
+        address_space_dsm_memcpy_cached(true, ptr, dsm_buf,
+                                        sizeof(dsm_buf));
 
         dirty_log_mask = memory_region_get_dirty_log_mask(mr);
         dirty_log_mask &= ~(1 << DIRTY_MEMORY_CODE);
@@ -306,6 +321,7 @@ static inline void glue(address_space_stl_internal, SUFFIX)(ARG1_DECL,
     MemTxResult *result, enum device_endian endian)
 {
     uint8_t *ptr;
+    uint8_t dsm_buf[4];
     MemoryRegion *mr;
     hwaddr l = 4;
     hwaddr addr1;
@@ -323,15 +339,17 @@ static inline void glue(address_space_stl_internal, SUFFIX)(ARG1_DECL,
         ptr = qemu_map_ram_ptr(mr->ram_block, addr1);
         switch (endian) {
         case DEVICE_LITTLE_ENDIAN:
-            stl_le_p(ptr, val);
+            stl_le_p(dsm_buf, val);
             break;
         case DEVICE_BIG_ENDIAN:
-            stl_be_p(ptr, val);
+            stl_be_p(dsm_buf, val);
             break;
         default:
-            stl_p(ptr, val);
+            stl_p(dsm_buf, val);
             break;
         }
+        address_space_dsm_memcpy_cached(true, ptr, dsm_buf,
+                                        sizeof(dsm_buf));
         invalidate_and_set_dirty(mr, addr1, 4);
         r = MEMTX_OK;
     }
@@ -369,6 +387,7 @@ void glue(address_space_stb, SUFFIX)(ARG1_DECL,
     hwaddr addr, uint8_t val, MemTxAttrs attrs, MemTxResult *result)
 {
     uint8_t *ptr;
+    uint8_t dsm_buf;
     MemoryRegion *mr;
     hwaddr l = 1;
     hwaddr addr1;
@@ -383,7 +402,9 @@ void glue(address_space_stb, SUFFIX)(ARG1_DECL,
     } else {
         /* RAM case */
         ptr = qemu_map_ram_ptr(mr->ram_block, addr1);
-        stb_p(ptr, val);
+        stb_p(&dsm_buf, val);
+        address_space_dsm_memcpy_cached(true, ptr, &dsm_buf,
+                                        sizeof(dsm_buf));
         invalidate_and_set_dirty(mr, addr1, 1);
         r = MEMTX_OK;
     }
@@ -402,6 +423,7 @@ static inline void glue(address_space_stw_internal, SUFFIX)(ARG1_DECL,
     MemTxResult *result, enum device_endian endian)
 {
     uint8_t *ptr;
+    uint8_t dsm_buf[2];
     MemoryRegion *mr;
     hwaddr l = 2;
     hwaddr addr1;
@@ -419,15 +441,17 @@ static inline void glue(address_space_stw_internal, SUFFIX)(ARG1_DECL,
         ptr = qemu_map_ram_ptr(mr->ram_block, addr1);
         switch (endian) {
         case DEVICE_LITTLE_ENDIAN:
-            stw_le_p(ptr, val);
+            stw_le_p(dsm_buf, val);
             break;
         case DEVICE_BIG_ENDIAN:
-            stw_be_p(ptr, val);
+            stw_be_p(dsm_buf, val);
             break;
         default:
-            stw_p(ptr, val);
+            stw_p(dsm_buf, val);
             break;
         }
+        address_space_dsm_memcpy_cached(true, ptr, dsm_buf,
+                                        sizeof(dsm_buf));
         invalidate_and_set_dirty(mr, addr1, 2);
         r = MEMTX_OK;
     }
@@ -466,6 +490,7 @@ static void glue(address_space_stq_internal, SUFFIX)(ARG1_DECL,
     MemTxResult *result, enum device_endian endian)
 {
     uint8_t *ptr;
+    uint8_t dsm_buf[8];
     MemoryRegion *mr;
     hwaddr l = 8;
     hwaddr addr1;
@@ -483,15 +508,17 @@ static void glue(address_space_stq_internal, SUFFIX)(ARG1_DECL,
         ptr = qemu_map_ram_ptr(mr->ram_block, addr1);
         switch (endian) {
         case DEVICE_LITTLE_ENDIAN:
-            stq_le_p(ptr, val);
+            stq_le_p(dsm_buf, val);
             break;
         case DEVICE_BIG_ENDIAN:
-            stq_be_p(ptr, val);
+            stq_be_p(dsm_buf, val);
             break;
         default:
-            stq_p(ptr, val);
+            stq_p(dsm_buf, val);
             break;
         }
+        address_space_dsm_memcpy_cached(true, ptr, dsm_buf,
+                                        sizeof(dsm_buf));
         invalidate_and_set_dirty(mr, addr1, 8);
         r = MEMTX_OK;
     }

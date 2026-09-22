@@ -423,6 +423,7 @@ static QemuCond qemu_pause_cond;
 
 /* mutex and cond for remote cpu */
 static QemuCond qemu_remote_cpu_cond;
+static QemuCond qemu_remote_cpu_done_cond;
 static QemuMutex qemu_remote_mutex;
 
 void qemu_init_cpu_loop(void)
@@ -432,6 +433,7 @@ void qemu_init_cpu_loop(void)
     qemu_cond_init(&qemu_pause_cond);
     qemu_mutex_init(&bql);
 
+    qemu_cond_init(&qemu_remote_cpu_done_cond);
     qemu_cond_init(&qemu_remote_cpu_cond);
     qemu_mutex_init(&qemu_remote_mutex);
 
@@ -940,15 +942,24 @@ void qemu_mutex_unlock_remote(void)
 
 void remote_cpu_count_dec(void)
 {
-    wait_remote_cpu_count--;
+    if (wait_remote_cpu_count > 0 && --wait_remote_cpu_count == 0) {
+        qemu_cond_signal(&qemu_remote_cpu_done_cond);
+    }
 }
 
-void wakeup_remote_cpu(void) {
-    qemu_cond_broadcast(&qemu_remote_cpu_cond);
+void wakeup_remote_cpu(void)
+{
     MachineState *ms = MACHINE(qdev_get_machine());
-    wait_remote_cpu_count = ms->smp.cpus - ms->local_cpus;
-    while (wait_remote_cpu_count > 0) {
-        /* wait all remote cpu thread to change CPU status */
-        /* Need to do: use cond to improve */
+
+    if (ms->local_cpus == ms->smp.cpus) {
+        return;
     }
+
+    qemu_mutex_lock(&qemu_remote_mutex);
+    wait_remote_cpu_count = ms->smp.cpus - ms->local_cpus;
+    qemu_cond_broadcast(&qemu_remote_cpu_cond);
+    while (wait_remote_cpu_count > 0) {
+        qemu_cond_wait(&qemu_remote_cpu_done_cond, &qemu_remote_mutex);
+    }
+    qemu_mutex_unlock(&qemu_remote_mutex);
 }
