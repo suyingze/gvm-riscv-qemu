@@ -584,6 +584,7 @@ struct kvm_dsm_riscv_ipi;
 int kvm_riscv_dsm_ipi_handle(const struct kvm_dsm_riscv_ipi *ipi);
 struct kvm_dsm_riscv_hsm;
 int kvm_riscv_dsm_hsm_start_handle(const struct kvm_dsm_riscv_hsm *hsm);
+int kvm_riscv_dsm_ext_irq_handle(int target_vcpu_id, int level);
 struct kvm_irq_routing;
 int kvm_ioapic_router_handle(struct kvm_irq_routing *routing);
 #endif

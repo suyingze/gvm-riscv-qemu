@@ -47,6 +47,7 @@
 #include "migration/misc.h"
 #include "system/runstate.h"
 #include "hw/riscv/numa.h"
+#include "interrupt-router.h"
 
 #define PR_RISCV_V_SET_CONTROL            69
 #define PR_RISCV_V_VSTATE_CTRL_ON          2
@@ -1744,6 +1745,8 @@ void kvm_riscv_reset_vcpu(RISCVCPU *cpu)
 
 void kvm_riscv_set_irq(RISCVCPU *cpu, int irq, int level)
 {
+    CPUState *cs = CPU(cpu);
+    MachineState *ms = MACHINE(qdev_get_machine());
     int ret;
     unsigned virq = level ? KVM_INTERRUPT_SET : KVM_INTERRUPT_UNSET;
 
@@ -1752,7 +1755,26 @@ void kvm_riscv_set_irq(RISCVCPU *cpu, int irq, int level)
         abort();
     }
 
-    ret = kvm_vcpu_ioctl(CPU(cpu), KVM_INTERRUPT, &virq);
+    if (!cs->local) {
+        ret = riscv_ext_irq_forwarding(cs->cpu_index, level);
+        if (ret < 0) {
+            error_report("failed to forward RISC-V external interrupt "
+                         "target-vcpu=%d level=%d: %s",
+                         cs->cpu_index, level, strerror(-ret));
+        }
+        return;
+    }
+
+    /*
+     * QEMU 0 owns the authoritative PLIC in a distributed VM.  Other QEMU
+     * processes still instantiate a shadow PLIC as part of the virt machine,
+     * but its output must not overwrite a level forwarded by QEMU 0.
+     */
+    if (ms->qemu_nums > 1 && ms->local_cpu_start_index != 0) {
+        return;
+    }
+
+    ret = kvm_vcpu_ioctl(cs, KVM_INTERRUPT, &virq);
     if (ret < 0) {
         perror("Set irq failed");
         abort();

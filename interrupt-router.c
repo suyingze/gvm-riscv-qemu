@@ -49,6 +49,11 @@ static QEMUFile **listen_rsp_files = NULL;
 
 QemuMutex ipi_mutex;
 QemuMutex io_forwarding_mutex;
+static bool io_router_ready;
+
+static uint8_t *riscv_ext_irq_levels;
+static uint64_t riscv_ext_irq_send_count;
+static uint64_t riscv_ext_irq_recv_count;
 
 
 int parse_cluster_iplist(const char *cluster_iplist)
@@ -116,6 +121,7 @@ enum forward_type {
     EXIT,
     RISCV_IPI,
     RISCV_HSM_START,
+    RISCV_EXT_IRQ,
 };
 
 enum rdma_role {
@@ -321,6 +327,26 @@ static void *io_router_loop(void *arg)
                     }
                 }
                 break;
+            case RISCV_EXT_IRQ: {
+                uint32_t level = qemu_get_be32(req_file);
+                uint64_t recv_count;
+
+                ret = kvm_riscv_dsm_ext_irq_handle(cpu_index, level);
+                recv_count = __sync_add_and_fetch(&riscv_ext_irq_recv_count,
+                                                  1);
+                if (recv_count <= 16 || !(recv_count & (recv_count - 1))) {
+                    printf("RISC-V external IRQ receive target=%d level=%u "
+                           "count=%" PRIu64 " ret=%d\n",
+                           cpu_index, level, recv_count, ret);
+                    fflush(stdout);
+                }
+                if (ret < 0) {
+                    error_report("failed to inject forwarded RISC-V external "
+                                 "interrupt target-vcpu=%d level=%u: %s",
+                                 cpu_index, level, strerror(-ret));
+                }
+                break;
+            }
             case APIC_BASE:
 #if 0
                 host = qemu_get_sbe32(req_file);
@@ -778,6 +804,8 @@ static void connect_io_router(void)
 void disconnect_io_router(void)
 {
     MachineState *ms = MACHINE(qdev_get_machine());
+
+    io_router_ready = false;
     if (ms->local_cpus == ms->smp.cpus) {
         return;
     }
@@ -801,6 +829,8 @@ void disconnect_io_router(void)
     g_free(listen_req_files);
     g_free(listen_rsp_files);
     g_free(router_hosts);
+    g_free(riscv_ext_irq_levels);
+    riscv_ext_irq_levels = NULL;
 }
 
 void start_io_router(void)
@@ -812,6 +842,7 @@ void start_io_router(void)
     MachineState *ms = MACHINE(qdev_get_machine());
     qemu_mutex_init(&io_forwarding_mutex);
     qemu_mutex_init(&ipi_mutex);
+    io_router_ready = false;
     if (ms->local_cpus == ms->smp.cpus) {
         return;
     }
@@ -826,12 +857,14 @@ void start_io_router(void)
     rsp_files = (QEMUFile **)g_malloc0(size);
     listen_req_files = (QEMUFile **)g_malloc0(size);
     listen_rsp_files = (QEMUFile **)g_malloc0(size);
+    riscv_ext_irq_levels = g_new0(uint8_t, ms->smp.cpus);
 
 
     qemu_thread_create(&(router.thread), "io-router-listener", qemu_io_router_thread_run,
                    &router, QEMU_THREAD_JOINABLE);
 
     connect_io_router();
+    io_router_ready = true;
 }
 
 /*
@@ -1129,6 +1162,59 @@ void riscv_hsm_start_forwarding(const struct kvm_dsm_riscv_hsm *hsm)
     }
 
     qemu_mutex_unlock(&io_forwarding_mutex);
+}
+
+int riscv_ext_irq_forwarding(uint32_t target_vcpu_id, int level)
+{
+    MachineState *ms = MACHINE(qdev_get_machine());
+    int local_qemu = ms->local_cpu_start_index / ms->local_cpus;
+    int target_qemu = target_vcpu_id / ms->local_cpus;
+    QEMUFile *io_connect_file;
+    uint64_t count;
+    int ret = 0;
+
+    /* QEMU 0 owns the authoritative PLIC and all emulated devices. */
+    if (local_qemu != 0 || !io_router_ready) {
+        return 0;
+    }
+    if (target_vcpu_id >= ms->smp.cpus || target_qemu >= ms->qemu_nums ||
+        target_qemu == local_qemu || (level != 0 && level != 1)) {
+        return -EINVAL;
+    }
+
+    qemu_mutex_lock(&io_forwarding_mutex);
+
+    if (riscv_ext_irq_levels[target_vcpu_id] == level) {
+        goto out;
+    }
+
+    io_connect_file = req_files[target_qemu];
+    if (!io_connect_file) {
+        ret = -ENOTCONN;
+        goto out;
+    }
+
+    qemu_put_be16(io_connect_file, RISCV_EXT_IRQ);
+    qemu_put_sbe32(io_connect_file, target_vcpu_id);
+    qemu_put_be32(io_connect_file, level);
+    qemu_fflush(io_connect_file);
+    ret = qemu_file_get_error(io_connect_file);
+    if (ret) {
+        goto out;
+    }
+
+    riscv_ext_irq_levels[target_vcpu_id] = level;
+    count = __sync_add_and_fetch(&riscv_ext_irq_send_count, 1);
+    if (count <= 16 || !(count & (count - 1))) {
+        printf("RISC-V external IRQ forward target=%u qemu=%d level=%d "
+               "count=%" PRIu64 "\n",
+               target_vcpu_id, target_qemu, level, count);
+        fflush(stdout);
+    }
+
+out:
+    qemu_mutex_unlock(&io_forwarding_mutex);
+    return ret;
 }
 
 void x2apic_forwarding(int cpu_index, __u64 data)

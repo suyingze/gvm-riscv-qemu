@@ -4633,6 +4633,23 @@ int kvm_riscv_dsm_hsm_start_handle(const struct kvm_dsm_riscv_hsm *hsm)
     return kvm_vm_ioctl(kvm_state, KVM_DSM_HSM_START, hsm);
 }
 
+int kvm_riscv_dsm_ext_irq_handle(int target_vcpu_id, int level)
+{
+#if defined(TARGET_RISCV)
+    CPUState *cpu = qemu_get_cpu(target_vcpu_id);
+    unsigned int virq;
+
+    if (!cpu || !cpu->local || (level != 0 && level != 1)) {
+        return -EINVAL;
+    }
+
+    virq = level ? KVM_INTERRUPT_SET : KVM_INTERRUPT_UNSET;
+    return kvm_vcpu_ioctl(cpu, KVM_INTERRUPT, &virq);
+#else
+    return -ENOSYS;
+#endif
+}
+
 int kvm_ioapic_irq_handle(int irq, int level)
 {
     int fd;
