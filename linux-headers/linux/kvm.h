@@ -206,9 +206,12 @@ struct kvm_dsm_riscv_ipi {
 struct kvm_dsm_riscv_hsm {
 	__u32 vcpu_id;
 	__u32 target_vcpu_id;
+	__u32 source_dsm_id;
+	__u32 pad;
 	__u64 start_addr;
 	__u64 opaque;
-	__u64 time_delta;
+	/* Guest counter value sampled by the source host. */
+	__u64 guest_cycles;
 };
 
 /*
