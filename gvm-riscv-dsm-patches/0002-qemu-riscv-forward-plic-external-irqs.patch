@@ -1,0 +1,274 @@
+From: GVM RISC-V DSM migration
+Subject: [PATCH 2/2] target/riscv: forward PLIC external IRQs across DSM nodes
+
+Keep QEMU node 0 as the authoritative PLIC instance.  When its PLIC
+output targets a vCPU owned by another QEMU process, send the target vCPU
+and interrupt level over the existing interrupt-router connection.  The
+destination injects the level through KVM_INTERRUPT.  Ignore shadow PLIC
+outputs on non-zero nodes so they cannot overwrite the forwarded level.
+
+This patch is an incremental archive of the cross-node external interrupt
+work.  It applies after the minimal RISC-V DSM QEMU changes.
+---
+ accel/kvm/kvm-all.c        | 17 ++++++++++++
+ include/system/kvm.h       |  1 +
+ interrupt-router.c         | 86 ++++++++++++++++++++++++++++++++++++++++++++++
+ interrupt-router.h         |  1 +
+ target/riscv/kvm/kvm-cpu.c | 24 +++++++++++--
+ 5 files changed, 127 insertions(+), 2 deletions(-)
+
+diff --git a/accel/kvm/kvm-all.c b/accel/kvm/kvm-all.c
+index 586508dd6..46730e14f 100644
+--- a/accel/kvm/kvm-all.c
++++ b/accel/kvm/kvm-all.c
+@@ -4633,6 +4633,23 @@ int kvm_riscv_dsm_hsm_start_handle(const struct kvm_dsm_riscv_hsm *hsm)
+     return kvm_vm_ioctl(kvm_state, KVM_DSM_HSM_START, hsm);
+ }
+ 
++int kvm_riscv_dsm_ext_irq_handle(int target_vcpu_id, int level)
++{
++#if defined(TARGET_RISCV)
++    CPUState *cpu = qemu_get_cpu(target_vcpu_id);
++    unsigned int virq;
++
++    if (!cpu || !cpu->local || (level != 0 && level != 1)) {
++        return -EINVAL;
++    }
++
++    virq = level ? KVM_INTERRUPT_SET : KVM_INTERRUPT_UNSET;
++    return kvm_vcpu_ioctl(cpu, KVM_INTERRUPT, &virq);
++#else
++    return -ENOSYS;
++#endif
++}
++
+ int kvm_ioapic_irq_handle(int irq, int level)
+ {
+     int fd;
+diff --git a/include/system/kvm.h b/include/system/kvm.h
+index ca9fcdb9b..03100cbe8 100644
+--- a/include/system/kvm.h
++++ b/include/system/kvm.h
+@@ -584,6 +584,7 @@ struct kvm_dsm_riscv_ipi;
+ int kvm_riscv_dsm_ipi_handle(const struct kvm_dsm_riscv_ipi *ipi);
+ struct kvm_dsm_riscv_hsm;
+ int kvm_riscv_dsm_hsm_start_handle(const struct kvm_dsm_riscv_hsm *hsm);
++int kvm_riscv_dsm_ext_irq_handle(int target_vcpu_id, int level);
+ struct kvm_irq_routing;
+ int kvm_ioapic_router_handle(struct kvm_irq_routing *routing);
+ #endif
+diff --git a/interrupt-router.c b/interrupt-router.c
+index e454d1ef0..4055e4dce 100644
+--- a/interrupt-router.c
++++ b/interrupt-router.c
+@@ -49,6 +49,11 @@ static QEMUFile **listen_rsp_files = NULL;
+ 
+ QemuMutex ipi_mutex;
+ QemuMutex io_forwarding_mutex;
++static bool io_router_ready;
++
++static uint8_t *riscv_ext_irq_levels;
++static uint64_t riscv_ext_irq_send_count;
++static uint64_t riscv_ext_irq_recv_count;
+ 
+ 
+ int parse_cluster_iplist(const char *cluster_iplist)
+@@ -116,6 +121,7 @@ enum forward_type {
+     EXIT,
+     RISCV_IPI,
+     RISCV_HSM_START,
++    RISCV_EXT_IRQ,
+ };
+ 
+ enum rdma_role {
+@@ -321,6 +327,26 @@ static void *io_router_loop(void *arg)
+                     }
+                 }
+                 break;
++            case RISCV_EXT_IRQ: {
++                uint32_t level = qemu_get_be32(req_file);
++                uint64_t recv_count;
++
++                ret = kvm_riscv_dsm_ext_irq_handle(cpu_index, level);
++                recv_count = __sync_add_and_fetch(&riscv_ext_irq_recv_count,
++                                                  1);
++                if (recv_count <= 16 || !(recv_count & (recv_count - 1))) {
++                    printf("RISC-V external IRQ receive target=%d level=%u "
++                           "count=%" PRIu64 " ret=%d\n",
++                           cpu_index, level, recv_count, ret);
++                    fflush(stdout);
++                }
++                if (ret < 0) {
++                    error_report("failed to inject forwarded RISC-V external "
++                                 "interrupt target-vcpu=%d level=%u: %s",
++                                 cpu_index, level, strerror(-ret));
++                }
++                break;
++            }
+             case APIC_BASE:
+ #if 0
+                 host = qemu_get_sbe32(req_file);
+@@ -778,6 +804,8 @@ static void connect_io_router(void)
+ void disconnect_io_router(void)
+ {
+     MachineState *ms = MACHINE(qdev_get_machine());
++
++    io_router_ready = false;
+     if (ms->local_cpus == ms->smp.cpus) {
+         return;
+     }
+@@ -801,6 +829,8 @@ void disconnect_io_router(void)
+     g_free(listen_req_files);
+     g_free(listen_rsp_files);
+     g_free(router_hosts);
++    g_free(riscv_ext_irq_levels);
++    riscv_ext_irq_levels = NULL;
+ }
+ 
+ void start_io_router(void)
+@@ -812,6 +842,7 @@ void start_io_router(void)
+     MachineState *ms = MACHINE(qdev_get_machine());
+     qemu_mutex_init(&io_forwarding_mutex);
+     qemu_mutex_init(&ipi_mutex);
++    io_router_ready = false;
+     if (ms->local_cpus == ms->smp.cpus) {
+         return;
+     }
+@@ -826,12 +857,14 @@ void start_io_router(void)
+     rsp_files = (QEMUFile **)g_malloc0(size);
+     listen_req_files = (QEMUFile **)g_malloc0(size);
+     listen_rsp_files = (QEMUFile **)g_malloc0(size);
++    riscv_ext_irq_levels = g_new0(uint8_t, ms->smp.cpus);
+ 
+ 
+     qemu_thread_create(&(router.thread), "io-router-listener", qemu_io_router_thread_run,
+                    &router, QEMU_THREAD_JOINABLE);
+ 
+     connect_io_router();
++    io_router_ready = true;
+ }
+ 
+ /*
+@@ -1131,6 +1164,59 @@ void riscv_hsm_start_forwarding(const struct kvm_dsm_riscv_hsm *hsm)
+     qemu_mutex_unlock(&io_forwarding_mutex);
+ }
+ 
++int riscv_ext_irq_forwarding(uint32_t target_vcpu_id, int level)
++{
++    MachineState *ms = MACHINE(qdev_get_machine());
++    int local_qemu = ms->local_cpu_start_index / ms->local_cpus;
++    int target_qemu = target_vcpu_id / ms->local_cpus;
++    QEMUFile *io_connect_file;
++    uint64_t count;
++    int ret = 0;
++
++    /* QEMU 0 owns the authoritative PLIC and all emulated devices. */
++    if (local_qemu != 0 || !io_router_ready) {
++        return 0;
++    }
++    if (target_vcpu_id >= ms->smp.cpus || target_qemu >= ms->qemu_nums ||
++        target_qemu == local_qemu || (level != 0 && level != 1)) {
++        return -EINVAL;
++    }
++
++    qemu_mutex_lock(&io_forwarding_mutex);
++
++    if (riscv_ext_irq_levels[target_vcpu_id] == level) {
++        goto out;
++    }
++
++    io_connect_file = req_files[target_qemu];
++    if (!io_connect_file) {
++        ret = -ENOTCONN;
++        goto out;
++    }
++
++    qemu_put_be16(io_connect_file, RISCV_EXT_IRQ);
++    qemu_put_sbe32(io_connect_file, target_vcpu_id);
++    qemu_put_be32(io_connect_file, level);
++    qemu_fflush(io_connect_file);
++    ret = qemu_file_get_error(io_connect_file);
++    if (ret) {
++        goto out;
++    }
++
++    riscv_ext_irq_levels[target_vcpu_id] = level;
++    count = __sync_add_and_fetch(&riscv_ext_irq_send_count, 1);
++    if (count <= 16 || !(count & (count - 1))) {
++        printf("RISC-V external IRQ forward target=%u qemu=%d level=%d "
++               "count=%" PRIu64 "\n",
++               target_vcpu_id, target_qemu, level, count);
++        fflush(stdout);
++    }
++
++out:
++    qemu_mutex_unlock(&io_forwarding_mutex);
++    return ret;
++}
++
+ void x2apic_forwarding(int cpu_index, __u64 data)
+ {
+     qemu_mutex_lock(&io_forwarding_mutex);
+diff --git a/interrupt-router.h b/interrupt-router.h
+index 468a88a14..0a3bfcc31 100644
+--- a/interrupt-router.h
++++ b/interrupt-router.h
+@@ -36,6 +36,7 @@ void special_interrupt_forwarding(int cpu_index, int mask);
+ void startup_forwarding(int cpu_index, uint32_t val, uint32_t val2, uint32_t dest_id);
+ void riscv_ipi_forwarding(const struct kvm_dsm_riscv_ipi *ipi);
+ void riscv_hsm_start_forwarding(const struct kvm_dsm_riscv_hsm *hsm);
++int riscv_ext_irq_forwarding(uint32_t target_vcpu_id, int level);
+ void x2apic_forwarding(int cpu_index, __u64 data);
+ void apic_base_forwarding(int cpu_index, bool host, uint32_t index, __u64 data);
+ void init_level_deassert_forwarding(int cpu_index);
+diff --git a/target/riscv/kvm/kvm-cpu.c b/target/riscv/kvm/kvm-cpu.c
+index 5c19062c1..723f87a95 100644
+--- a/target/riscv/kvm/kvm-cpu.c
++++ b/target/riscv/kvm/kvm-cpu.c
+@@ -47,6 +47,7 @@
+ #include "migration/misc.h"
+ #include "system/runstate.h"
+ #include "hw/riscv/numa.h"
++#include "interrupt-router.h"
+ 
+ #define PR_RISCV_V_SET_CONTROL            69
+ #define PR_RISCV_V_VSTATE_CTRL_ON          2
+@@ -1744,6 +1745,8 @@ void kvm_riscv_reset_vcpu(RISCVCPU *cpu)
+ 
+ void kvm_riscv_set_irq(RISCVCPU *cpu, int irq, int level)
+ {
++    CPUState *cs = CPU(cpu);
++    MachineState *ms = MACHINE(qdev_get_machine());
+     int ret;
+     unsigned virq = level ? KVM_INTERRUPT_SET : KVM_INTERRUPT_UNSET;
+ 
+@@ -1752,7 +1755,26 @@ void kvm_riscv_set_irq(RISCVCPU *cpu, int irq, int level)
+         abort();
+     }
+ 
+-    ret = kvm_vcpu_ioctl(CPU(cpu), KVM_INTERRUPT, &virq);
++    if (!cs->local) {
++        ret = riscv_ext_irq_forwarding(cs->cpu_index, level);
++        if (ret < 0) {
++            error_report("failed to forward RISC-V external interrupt "
++                         "target-vcpu=%d level=%d: %s",
++                         cs->cpu_index, level, strerror(-ret));
++        }
++        return;
++    }
++
++    /*
++     * QEMU 0 owns the authoritative PLIC in a distributed VM.  Other QEMU
++     * processes still instantiate a shadow PLIC as part of the virt machine,
++     * but its output must not overwrite a level forwarded by QEMU 0.
++     */
++    if (ms->qemu_nums > 1 && ms->local_cpu_start_index != 0) {
++        return;
++    }
++
++    ret = kvm_vcpu_ioctl(cs, KVM_INTERRUPT, &virq);
+     if (ret < 0) {
+         perror("Set irq failed");
+         abort();
+-- 
+2.43.0

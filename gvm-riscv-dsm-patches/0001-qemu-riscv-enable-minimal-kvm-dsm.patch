@@ -1,0 +1,912 @@
+diff --git a/accel/kvm/kvm-all.c b/accel/kvm/kvm-all.c
+index 586508dd68fad675873ed5220ef87dc5617f6150..46730e14f3523094cbe852c72e618078fb5d3576 100644
+--- a/accel/kvm/kvm-all.c
++++ b/accel/kvm/kvm-all.c
+@@ -4633,6 +4633,23 @@ int kvm_riscv_dsm_hsm_start_handle(const struct kvm_dsm_riscv_hsm *hsm)
+     return kvm_vm_ioctl(kvm_state, KVM_DSM_HSM_START, hsm);
+ }
+ 
++int kvm_riscv_dsm_ext_irq_handle(int target_vcpu_id, int level)
++{
++#if defined(TARGET_RISCV)
++    CPUState *cpu = qemu_get_cpu(target_vcpu_id);
++    unsigned int virq;
++
++    if (!cpu || !cpu->local || (level != 0 && level != 1)) {
++        return -EINVAL;
++    }
++
++    virq = level ? KVM_INTERRUPT_SET : KVM_INTERRUPT_UNSET;
++    return kvm_vcpu_ioctl(cpu, KVM_INTERRUPT, &virq);
++#else
++    return -ENOSYS;
++#endif
++}
++
+ int kvm_ioapic_irq_handle(int irq, int level)
+ {
+     int fd;
+diff --git a/hw/riscv/virt.c b/hw/riscv/virt.c
+index 47e573f85ab165b2e7604411d0addcb2696b8a87..622544e1615a9c2bd9110d9a91ba900558d36664 100644
+--- a/hw/riscv/virt.c
++++ b/hw/riscv/virt.c
+@@ -58,6 +58,7 @@
+ #include "qapi/qapi-visit-common.h"
+ #include "hw/virtio/virtio-iommu.h"
+ #include "hw/uefi/var-service-api.h"
++#include "interrupt-router.h"
+ 
+ /* KVM AIA only supports APLIC MSI. APLIC Wired is always emulated by QEMU. */
+ static bool virt_use_kvm_aia_aplic_imsic(RISCVVirtAIAType aia_type)
+@@ -1534,6 +1535,40 @@ static void virt_machine_init(MachineState *machine)
+     int i, base_hartid, hart_count;
+     int socket_count = riscv_socket_count(machine);
+ 
++    /*
++     * A distributed VM exposes all harts with -smp, but each QEMU process
++     * runs only its -local-cpu slice.  Enable kernel DSM before RAM memslots
++     * are installed so their HVA/GFN mappings can be registered as created.
++     */
++    if (machine->local_cpus != machine->smp.cpus && !machine->shm_path) {
++        struct kvm_dsm_params params = { 0 };
++        char **cluster_iplist;
++        int ret;
++
++        if (!kvm_enabled()) {
++            error_report("RISC-V DSM requires KVM acceleration");
++            exit(EXIT_FAILURE);
++        }
++        if (!kvm_check_extension(kvm_state, KVM_CAP_RISCV_DSM)) {
++            error_report("RISC-V KVM does not advertise DSM support");
++            exit(EXIT_FAILURE);
++        }
++
++        params.dsm_id = machine->local_cpu_start_index /
++                        machine->local_cpus;
++        cluster_iplist = get_cluster_iplist(&params.cluster_iplist_len);
++        params.cluster_iplist = (uintptr_t)cluster_iplist;
++
++        ret = kvm_vm_ioctl(kvm_state, KVM_DSM_ENABLE, &params);
++        if (ret < 0) {
++            error_report("failed to enable RISC-V kernel DSM: %s",
++                         strerror(-ret));
++            exit(EXIT_FAILURE);
++        }
++        info_report("RISC-V KVM DSM node %u enabled (%u nodes)",
++                    params.dsm_id, params.cluster_iplist_len);
++    }
++
+     s->memmap = virt_memmap;
+ 
+     /* Check socket count limit */
+diff --git a/include/exec/memory_ldst_cached.h.inc b/include/exec/memory_ldst_cached.h.inc
+index d7834f852c47c6f4b2d55427ffd10b82aadd69ab..61be545c1f4dc5326c232d5e0864bc52ec1911be 100644
+--- a/include/exec/memory_ldst_cached.h.inc
++++ b/include/exec/memory_ldst_cached.h.inc
+@@ -30,7 +30,14 @@ static inline uint16_t ADDRESS_SPACE_LD_CACHED(uw)(MemoryRegionCache *cache,
+     assert(addr < cache->len && 2 <= cache->len - addr);
+     fuzz_dma_read_cb(cache->xlat + addr, 2, cache->mrs.mr);
+     if (likely(cache->ptr)) {
+-        return LD_P(uw)(cache->ptr + addr);
++        uint8_t *gvm_dsm_ptr = cache->ptr + addr;
++        uint8_t gvm_dsm_buf[2];
++        uint16_t val;
++
++        address_space_dsm_memcpy_cached(false, gvm_dsm_ptr,
++                                        gvm_dsm_buf, sizeof(gvm_dsm_buf));
++        val = LD_P(uw)(gvm_dsm_buf);
++        return val;
+     } else {
+         return ADDRESS_SPACE_LD_CACHED_SLOW(uw)(cache, addr, attrs, result);
+     }
+@@ -42,7 +49,14 @@ static inline uint32_t ADDRESS_SPACE_LD_CACHED(l)(MemoryRegionCache *cache,
+     assert(addr < cache->len && 4 <= cache->len - addr);
+     fuzz_dma_read_cb(cache->xlat + addr, 4, cache->mrs.mr);
+     if (likely(cache->ptr)) {
+-        return LD_P(l)(cache->ptr + addr);
++        uint8_t *gvm_dsm_ptr = cache->ptr + addr;
++        uint8_t gvm_dsm_buf[4];
++        uint32_t val;
++
++        address_space_dsm_memcpy_cached(false, gvm_dsm_ptr,
++                                        gvm_dsm_buf, sizeof(gvm_dsm_buf));
++        val = LD_P(l)(gvm_dsm_buf);
++        return val;
+     } else {
+         return ADDRESS_SPACE_LD_CACHED_SLOW(l)(cache, addr, attrs, result);
+     }
+@@ -54,7 +68,14 @@ static inline uint64_t ADDRESS_SPACE_LD_CACHED(q)(MemoryRegionCache *cache,
+     assert(addr < cache->len && 8 <= cache->len - addr);
+     fuzz_dma_read_cb(cache->xlat + addr, 8, cache->mrs.mr);
+     if (likely(cache->ptr)) {
+-        return LD_P(q)(cache->ptr + addr);
++        uint8_t *gvm_dsm_ptr = cache->ptr + addr;
++        uint8_t gvm_dsm_buf[8];
++        uint64_t val;
++
++        address_space_dsm_memcpy_cached(false, gvm_dsm_ptr,
++                                        gvm_dsm_buf, sizeof(gvm_dsm_buf));
++        val = LD_P(q)(gvm_dsm_buf);
++        return val;
+     } else {
+         return ADDRESS_SPACE_LD_CACHED_SLOW(q)(cache, addr, attrs, result);
+     }
+@@ -76,7 +97,12 @@ static inline void ADDRESS_SPACE_ST_CACHED(w)(MemoryRegionCache *cache,
+ {
+     assert(addr < cache->len && 2 <= cache->len - addr);
+     if (likely(cache->ptr)) {
+-        ST_P(w)(cache->ptr + addr, val);
++        uint8_t *gvm_dsm_ptr = cache->ptr + addr;
++        uint8_t gvm_dsm_buf[2];
++
++        ST_P(w)(gvm_dsm_buf, val);
++        address_space_dsm_memcpy_cached(true, gvm_dsm_ptr,
++                                        gvm_dsm_buf, sizeof(gvm_dsm_buf));
+     } else {
+         ADDRESS_SPACE_ST_CACHED_SLOW(w)(cache, addr, val, attrs, result);
+     }
+@@ -87,7 +113,12 @@ static inline void ADDRESS_SPACE_ST_CACHED(l)(MemoryRegionCache *cache,
+ {
+     assert(addr < cache->len && 4 <= cache->len - addr);
+     if (likely(cache->ptr)) {
+-        ST_P(l)(cache->ptr + addr, val);
++        uint8_t *gvm_dsm_ptr = cache->ptr + addr;
++        uint8_t gvm_dsm_buf[4];
++
++        ST_P(l)(gvm_dsm_buf, val);
++        address_space_dsm_memcpy_cached(true, gvm_dsm_ptr,
++                                        gvm_dsm_buf, sizeof(gvm_dsm_buf));
+     } else {
+         ADDRESS_SPACE_ST_CACHED_SLOW(l)(cache, addr, val, attrs, result);
+     }
+@@ -98,7 +129,12 @@ static inline void ADDRESS_SPACE_ST_CACHED(q)(MemoryRegionCache *cache,
+ {
+     assert(addr < cache->len && 8 <= cache->len - addr);
+     if (likely(cache->ptr)) {
+-        ST_P(q)(cache->ptr + addr, val);
++        uint8_t *gvm_dsm_ptr = cache->ptr + addr;
++        uint8_t gvm_dsm_buf[8];
++
++        ST_P(q)(gvm_dsm_buf, val);
++        address_space_dsm_memcpy_cached(true, gvm_dsm_ptr,
++                                        gvm_dsm_buf, sizeof(gvm_dsm_buf));
+     } else {
+         ADDRESS_SPACE_ST_CACHED_SLOW(q)(cache, addr, val, attrs, result);
+     }
+diff --git a/include/system/kvm.h b/include/system/kvm.h
+index ca9fcdb9b0d603de2af4861b0392878ce86d12bf..03100cbe82899b20a4b5667384bd3abcfc059112 100644
+--- a/include/system/kvm.h
++++ b/include/system/kvm.h
+@@ -584,6 +584,7 @@ struct kvm_dsm_riscv_ipi;
+ int kvm_riscv_dsm_ipi_handle(const struct kvm_dsm_riscv_ipi *ipi);
+ struct kvm_dsm_riscv_hsm;
+ int kvm_riscv_dsm_hsm_start_handle(const struct kvm_dsm_riscv_hsm *hsm);
++int kvm_riscv_dsm_ext_irq_handle(int target_vcpu_id, int level);
+ struct kvm_irq_routing;
+ int kvm_ioapic_router_handle(struct kvm_irq_routing *routing);
+ #endif
+diff --git a/include/system/memory.h b/include/system/memory.h
+index 30485668e6c521a8e6f09e37bb9e49ede00ec36b..bd33e4a9e8bc5739f8350a12793908c8b025da3c 100644
+--- a/include/system/memory.h
++++ b/include/system/memory.h
+@@ -2896,13 +2896,20 @@ struct MemoryRegionCache {
+ #define ARG1_DECL    MemoryRegionCache *cache
+ #include "exec/memory_ldst.h.inc"
+ 
++int address_space_dsm_memcpy_cached(bool is_write, void *host_virt_addr,
++                                    void *buffer, hwaddr len);
++
+ /* Inline fast path for direct RAM access.  */
+ static inline uint8_t address_space_ldub_cached(MemoryRegionCache *cache,
+     hwaddr addr, MemTxAttrs attrs, MemTxResult *result)
+ {
+     assert(addr < cache->len);
+     if (likely(cache->ptr)) {
+-        return ldub_p(cache->ptr + addr);
++        uint8_t *gvm_dsm_ptr = cache->ptr + addr;
++        uint8_t val;
++
++        address_space_dsm_memcpy_cached(false, gvm_dsm_ptr, &val, 1);
++        return val;
+     } else {
+         return address_space_ldub_cached_slow(cache, addr, attrs, result);
+     }
+@@ -2913,7 +2920,9 @@ static inline void address_space_stb_cached(MemoryRegionCache *cache,
+ {
+     assert(addr < cache->len);
+     if (likely(cache->ptr)) {
+-        stb_p(cache->ptr + addr, val);
++        uint8_t *gvm_dsm_ptr = cache->ptr + addr;
++
++        address_space_dsm_memcpy_cached(true, gvm_dsm_ptr, &val, 1);
+     } else {
+         address_space_stb_cached_slow(cache, addr, val, attrs, result);
+     }
+@@ -3215,7 +3224,9 @@ address_space_read_cached(MemoryRegionCache *cache, hwaddr addr,
+     assert(addr < cache->len && len <= cache->len - addr);
+     fuzz_dma_read_cb(cache->xlat + addr, len, cache->mrs.mr);
+     if (likely(cache->ptr)) {
+-        memcpy(buf, cache->ptr + addr, len);
++        void *gvm_dsm_ptr = cache->ptr + addr;
++
++        address_space_dsm_memcpy_cached(false, gvm_dsm_ptr, buf, len);
+         return MEMTX_OK;
+     } else {
+         return address_space_read_cached_slow(cache, addr, buf, len);
+@@ -3236,7 +3247,10 @@ address_space_write_cached(MemoryRegionCache *cache, hwaddr addr,
+ {
+     assert(addr < cache->len && len <= cache->len - addr);
+     if (likely(cache->ptr)) {
+-        memcpy(cache->ptr + addr, buf, len);
++        void *gvm_dsm_ptr = cache->ptr + addr;
++
++        address_space_dsm_memcpy_cached(true, gvm_dsm_ptr,
++                                        (void *)buf, len);
+         return MEMTX_OK;
+     } else {
+         return address_space_write_cached_slow(cache, addr, buf, len);
+diff --git a/interrupt-router.c b/interrupt-router.c
+index e454d1ef09aec9e3f11e5368b90a848d03c8c9a6..4055e4dce114a91e422e0dc91d6ad8d1cac74093 100644
+--- a/interrupt-router.c
++++ b/interrupt-router.c
+@@ -49,6 +49,11 @@ static QEMUFile **listen_rsp_files = NULL;
+ 
+ QemuMutex ipi_mutex;
+ QemuMutex io_forwarding_mutex;
++static bool io_router_ready;
++
++static uint8_t *riscv_ext_irq_levels;
++static uint64_t riscv_ext_irq_send_count;
++static uint64_t riscv_ext_irq_recv_count;
+ 
+ 
+ int parse_cluster_iplist(const char *cluster_iplist)
+@@ -116,6 +121,7 @@ enum forward_type {
+     EXIT,
+     RISCV_IPI,
+     RISCV_HSM_START,
++    RISCV_EXT_IRQ,
+ };
+ 
+ enum rdma_role {
+@@ -321,6 +327,26 @@ static void *io_router_loop(void *arg)
+                     }
+                 }
+                 break;
++            case RISCV_EXT_IRQ: {
++                uint32_t level = qemu_get_be32(req_file);
++                uint64_t recv_count;
++
++                ret = kvm_riscv_dsm_ext_irq_handle(cpu_index, level);
++                recv_count = __sync_add_and_fetch(&riscv_ext_irq_recv_count,
++                                                  1);
++                if (recv_count <= 16 || !(recv_count & (recv_count - 1))) {
++                    printf("RISC-V external IRQ receive target=%d level=%u "
++                           "count=%" PRIu64 " ret=%d\n",
++                           cpu_index, level, recv_count, ret);
++                    fflush(stdout);
++                }
++                if (ret < 0) {
++                    error_report("failed to inject forwarded RISC-V external "
++                                 "interrupt target-vcpu=%d level=%u: %s",
++                                 cpu_index, level, strerror(-ret));
++                }
++                break;
++            }
+             case APIC_BASE:
+ #if 0
+                 host = qemu_get_sbe32(req_file);
+@@ -778,6 +804,8 @@ static void connect_io_router(void)
+ void disconnect_io_router(void)
+ {
+     MachineState *ms = MACHINE(qdev_get_machine());
++
++    io_router_ready = false;
+     if (ms->local_cpus == ms->smp.cpus) {
+         return;
+     }
+@@ -801,6 +829,8 @@ void disconnect_io_router(void)
+     g_free(listen_req_files);
+     g_free(listen_rsp_files);
+     g_free(router_hosts);
++    g_free(riscv_ext_irq_levels);
++    riscv_ext_irq_levels = NULL;
+ }
+ 
+ void start_io_router(void)
+@@ -812,6 +842,7 @@ void start_io_router(void)
+     MachineState *ms = MACHINE(qdev_get_machine());
+     qemu_mutex_init(&io_forwarding_mutex);
+     qemu_mutex_init(&ipi_mutex);
++    io_router_ready = false;
+     if (ms->local_cpus == ms->smp.cpus) {
+         return;
+     }
+@@ -826,12 +857,14 @@ void start_io_router(void)
+     rsp_files = (QEMUFile **)g_malloc0(size);
+     listen_req_files = (QEMUFile **)g_malloc0(size);
+     listen_rsp_files = (QEMUFile **)g_malloc0(size);
++    riscv_ext_irq_levels = g_new0(uint8_t, ms->smp.cpus);
+ 
+ 
+     qemu_thread_create(&(router.thread), "io-router-listener", qemu_io_router_thread_run,
+                    &router, QEMU_THREAD_JOINABLE);
+ 
+     connect_io_router();
++    io_router_ready = true;
+ }
+ 
+ /*
+@@ -1131,6 +1164,59 @@ void riscv_hsm_start_forwarding(const struct kvm_dsm_riscv_hsm *hsm)
+     qemu_mutex_unlock(&io_forwarding_mutex);
+ }
+ 
++int riscv_ext_irq_forwarding(uint32_t target_vcpu_id, int level)
++{
++    MachineState *ms = MACHINE(qdev_get_machine());
++    int local_qemu = ms->local_cpu_start_index / ms->local_cpus;
++    int target_qemu = target_vcpu_id / ms->local_cpus;
++    QEMUFile *io_connect_file;
++    uint64_t count;
++    int ret = 0;
++
++    /* QEMU 0 owns the authoritative PLIC and all emulated devices. */
++    if (local_qemu != 0 || !io_router_ready) {
++        return 0;
++    }
++    if (target_vcpu_id >= ms->smp.cpus || target_qemu >= ms->qemu_nums ||
++        target_qemu == local_qemu || (level != 0 && level != 1)) {
++        return -EINVAL;
++    }
++
++    qemu_mutex_lock(&io_forwarding_mutex);
++
++    if (riscv_ext_irq_levels[target_vcpu_id] == level) {
++        goto out;
++    }
++
++    io_connect_file = req_files[target_qemu];
++    if (!io_connect_file) {
++        ret = -ENOTCONN;
++        goto out;
++    }
++
++    qemu_put_be16(io_connect_file, RISCV_EXT_IRQ);
++    qemu_put_sbe32(io_connect_file, target_vcpu_id);
++    qemu_put_be32(io_connect_file, level);
++    qemu_fflush(io_connect_file);
++    ret = qemu_file_get_error(io_connect_file);
++    if (ret) {
++        goto out;
++    }
++
++    riscv_ext_irq_levels[target_vcpu_id] = level;
++    count = __sync_add_and_fetch(&riscv_ext_irq_send_count, 1);
++    if (count <= 16 || !(count & (count - 1))) {
++        printf("RISC-V external IRQ forward target=%u qemu=%d level=%d "
++               "count=%" PRIu64 "\n",
++               target_vcpu_id, target_qemu, level, count);
++        fflush(stdout);
++    }
++
++out:
++    qemu_mutex_unlock(&io_forwarding_mutex);
++    return ret;
++}
++
+ void x2apic_forwarding(int cpu_index, __u64 data)
+ {
+     qemu_mutex_lock(&io_forwarding_mutex);
+diff --git a/interrupt-router.h b/interrupt-router.h
+index 468a88a14b9220ec515915c891fa00809eb4cc40..0a3bfcc3111f69e90c5fcfaa45d712ce934b8782 100644
+--- a/interrupt-router.h
++++ b/interrupt-router.h
+@@ -36,6 +36,7 @@ void special_interrupt_forwarding(int cpu_index, int mask);
+ void startup_forwarding(int cpu_index, uint32_t val, uint32_t val2, uint32_t dest_id);
+ void riscv_ipi_forwarding(const struct kvm_dsm_riscv_ipi *ipi);
+ void riscv_hsm_start_forwarding(const struct kvm_dsm_riscv_hsm *hsm);
++int riscv_ext_irq_forwarding(uint32_t target_vcpu_id, int level);
+ void x2apic_forwarding(int cpu_index, __u64 data);
+ void apic_base_forwarding(int cpu_index, bool host, uint32_t index, __u64 data);
+ void init_level_deassert_forwarding(int cpu_index);
+diff --git a/linux-headers/linux/kvm.h b/linux-headers/linux/kvm.h
+index 86c1dd7d05df498fc256daa3c045e40c8f024d1c..25cbd5d8ae28127628abd6f0158c809636bdc8f6 100644
+--- a/linux-headers/linux/kvm.h
++++ b/linux-headers/linux/kvm.h
+@@ -975,6 +975,7 @@ struct kvm_enable_cap {
+ #define KVM_CAP_ARM_EL2_E2H0 241
+ #define KVM_CAP_RISCV_MP_STATE_RESET 242
+ #define KVM_CAP_X86_DSM 249
++#define KVM_CAP_RISCV_DSM 249
+ 
+ struct kvm_irq_routing_irqchip {
+ 	__u32 irqchip;
+@@ -1313,17 +1314,18 @@ struct kvm_vfio_spapr_tce {
+ #define KVM_GET_DEVICE_ATTR	  _IOW(KVMIO,  0xe2, struct kvm_device_attr)
+ #define KVM_HAS_DEVICE_ATTR	  _IOW(KVMIO,  0xe3, struct kvm_device_attr)
+ 
+-/* dsm */
++/* RISC-V GiantVM distributed shared memory (TCP/Ivy). */
+ struct kvm_dsm_params {
+-	__u32 dsm_index;
++	__u32 dsm_id;
+ 	__u32 cluster_iplist_len;
+-	void *cluster_iplist;
++	__u64 cluster_iplist;
+ };
+ #define KVM_DSM_ENABLE            _IOW(KVMIO,  0xf0, struct kvm_dsm_params)
+ 
+ /* DSM memcpy in qemu should be redirected to KVM to keep DSM page privilege consistent. */
+ struct kvm_dsm_memcpy {
+-	bool write;
++	__u8 write;
++	__u8 pad[7];
+ 	__u64 host_virt_addr;
+ 	__u64 userspace_addr;
+ 	__u64 length;
+@@ -1332,8 +1334,9 @@ struct kvm_dsm_memcpy {
+ 
+ /* DSM memory mapping in qemu should result in pinning the mapped pages in KVM DSM */
+ struct kvm_dsm_mempin {
+-	bool write;
+-	bool unpin;
++	__u8 write;
++	__u8 unpin;
++	__u8 pad[6];
+ 	__u64 host_virt_addr;
+ 	__u64 length;
+ };
+diff --git a/system/memory_ldst.c.inc b/system/memory_ldst.c.inc
+index 7f32d3d9ff39debdf50b16962f4e841a6789c150..07c5bd46c32baa8c7d7a7ec5d6af757299b53d3b 100644
+--- a/system/memory_ldst.c.inc
++++ b/system/memory_ldst.c.inc
+@@ -25,6 +25,7 @@ static inline uint32_t glue(address_space_ldl_internal, SUFFIX)(ARG1_DECL,
+     enum device_endian endian)
+ {
+     uint8_t *ptr;
++    uint8_t dsm_buf[4];
+     uint64_t val;
+     MemoryRegion *mr;
+     hwaddr l = 4;
+@@ -44,15 +45,17 @@ static inline uint32_t glue(address_space_ldl_internal, SUFFIX)(ARG1_DECL,
+         /* RAM case */
+         fuzz_dma_read_cb(addr, 4, mr);
+         ptr = qemu_map_ram_ptr(mr->ram_block, addr1);
++        address_space_dsm_memcpy_cached(false, ptr, dsm_buf,
++                                        sizeof(dsm_buf));
+         switch (endian) {
+         case DEVICE_LITTLE_ENDIAN:
+-            val = ldl_le_p(ptr);
++            val = ldl_le_p(dsm_buf);
+             break;
+         case DEVICE_BIG_ENDIAN:
+-            val = ldl_be_p(ptr);
++            val = ldl_be_p(dsm_buf);
+             break;
+         default:
+-            val = ldl_p(ptr);
++            val = ldl_p(dsm_buf);
+             break;
+         }
+         r = MEMTX_OK;
+@@ -94,6 +97,7 @@ static inline uint64_t glue(address_space_ldq_internal, SUFFIX)(ARG1_DECL,
+     enum device_endian endian)
+ {
+     uint8_t *ptr;
++    uint8_t dsm_buf[8];
+     uint64_t val;
+     MemoryRegion *mr;
+     hwaddr l = 8;
+@@ -113,15 +117,17 @@ static inline uint64_t glue(address_space_ldq_internal, SUFFIX)(ARG1_DECL,
+         /* RAM case */
+         fuzz_dma_read_cb(addr, 8, mr);
+         ptr = qemu_map_ram_ptr(mr->ram_block, addr1);
++        address_space_dsm_memcpy_cached(false, ptr, dsm_buf,
++                                        sizeof(dsm_buf));
+         switch (endian) {
+         case DEVICE_LITTLE_ENDIAN:
+-            val = ldq_le_p(ptr);
++            val = ldq_le_p(dsm_buf);
+             break;
+         case DEVICE_BIG_ENDIAN:
+-            val = ldq_be_p(ptr);
++            val = ldq_be_p(dsm_buf);
+             break;
+         default:
+-            val = ldq_p(ptr);
++            val = ldq_p(dsm_buf);
+             break;
+         }
+         r = MEMTX_OK;
+@@ -161,6 +167,7 @@ uint8_t glue(address_space_ldub, SUFFIX)(ARG1_DECL,
+     hwaddr addr, MemTxAttrs attrs, MemTxResult *result)
+ {
+     uint8_t *ptr;
++    uint8_t dsm_buf;
+     uint64_t val;
+     MemoryRegion *mr;
+     hwaddr l = 1;
+@@ -179,7 +186,9 @@ uint8_t glue(address_space_ldub, SUFFIX)(ARG1_DECL,
+         /* RAM case */
+         fuzz_dma_read_cb(addr, 1, mr);
+         ptr = qemu_map_ram_ptr(mr->ram_block, addr1);
+-        val = ldub_p(ptr);
++        address_space_dsm_memcpy_cached(false, ptr, &dsm_buf,
++                                        sizeof(dsm_buf));
++        val = ldub_p(&dsm_buf);
+         r = MEMTX_OK;
+     }
+     if (result) {
+@@ -198,6 +207,7 @@ static inline uint16_t glue(address_space_lduw_internal, SUFFIX)(ARG1_DECL,
+     enum device_endian endian)
+ {
+     uint8_t *ptr;
++    uint8_t dsm_buf[2];
+     uint64_t val;
+     MemoryRegion *mr;
+     hwaddr l = 2;
+@@ -217,15 +227,17 @@ static inline uint16_t glue(address_space_lduw_internal, SUFFIX)(ARG1_DECL,
+         /* RAM case */
+         fuzz_dma_read_cb(addr, 2, mr);
+         ptr = qemu_map_ram_ptr(mr->ram_block, addr1);
++        address_space_dsm_memcpy_cached(false, ptr, dsm_buf,
++                                        sizeof(dsm_buf));
+         switch (endian) {
+         case DEVICE_LITTLE_ENDIAN:
+-            val = lduw_le_p(ptr);
++            val = lduw_le_p(dsm_buf);
+             break;
+         case DEVICE_BIG_ENDIAN:
+-            val = lduw_be_p(ptr);
++            val = lduw_be_p(dsm_buf);
+             break;
+         default:
+-            val = lduw_p(ptr);
++            val = lduw_p(dsm_buf);
+             break;
+         }
+         r = MEMTX_OK;
+@@ -268,6 +280,7 @@ void glue(address_space_stl_notdirty, SUFFIX)(ARG1_DECL,
+     hwaddr addr, uint32_t val, MemTxAttrs attrs, MemTxResult *result)
+ {
+     uint8_t *ptr;
++    uint8_t dsm_buf[4];
+     MemoryRegion *mr;
+     hwaddr l = 4;
+     hwaddr addr1;
+@@ -283,7 +296,9 @@ void glue(address_space_stl_notdirty, SUFFIX)(ARG1_DECL,
+         r = memory_region_dispatch_write(mr, addr1, val, MO_32, attrs);
+     } else {
+         ptr = qemu_map_ram_ptr(mr->ram_block, addr1);
+-        stl_p(ptr, val);
++        stl_p(dsm_buf, val);
++        address_space_dsm_memcpy_cached(true, ptr, dsm_buf,
++                                        sizeof(dsm_buf));
+ 
+         dirty_log_mask = memory_region_get_dirty_log_mask(mr);
+         dirty_log_mask &= ~(1 << DIRTY_MEMORY_CODE);
+@@ -306,6 +321,7 @@ static inline void glue(address_space_stl_internal, SUFFIX)(ARG1_DECL,
+     MemTxResult *result, enum device_endian endian)
+ {
+     uint8_t *ptr;
++    uint8_t dsm_buf[4];
+     MemoryRegion *mr;
+     hwaddr l = 4;
+     hwaddr addr1;
+@@ -323,15 +339,17 @@ static inline void glue(address_space_stl_internal, SUFFIX)(ARG1_DECL,
+         ptr = qemu_map_ram_ptr(mr->ram_block, addr1);
+         switch (endian) {
+         case DEVICE_LITTLE_ENDIAN:
+-            stl_le_p(ptr, val);
++            stl_le_p(dsm_buf, val);
+             break;
+         case DEVICE_BIG_ENDIAN:
+-            stl_be_p(ptr, val);
++            stl_be_p(dsm_buf, val);
+             break;
+         default:
+-            stl_p(ptr, val);
++            stl_p(dsm_buf, val);
+             break;
+         }
++        address_space_dsm_memcpy_cached(true, ptr, dsm_buf,
++                                        sizeof(dsm_buf));
+         invalidate_and_set_dirty(mr, addr1, 4);
+         r = MEMTX_OK;
+     }
+@@ -369,6 +387,7 @@ void glue(address_space_stb, SUFFIX)(ARG1_DECL,
+     hwaddr addr, uint8_t val, MemTxAttrs attrs, MemTxResult *result)
+ {
+     uint8_t *ptr;
++    uint8_t dsm_buf;
+     MemoryRegion *mr;
+     hwaddr l = 1;
+     hwaddr addr1;
+@@ -383,7 +402,9 @@ void glue(address_space_stb, SUFFIX)(ARG1_DECL,
+     } else {
+         /* RAM case */
+         ptr = qemu_map_ram_ptr(mr->ram_block, addr1);
+-        stb_p(ptr, val);
++        stb_p(&dsm_buf, val);
++        address_space_dsm_memcpy_cached(true, ptr, &dsm_buf,
++                                        sizeof(dsm_buf));
+         invalidate_and_set_dirty(mr, addr1, 1);
+         r = MEMTX_OK;
+     }
+@@ -402,6 +423,7 @@ static inline void glue(address_space_stw_internal, SUFFIX)(ARG1_DECL,
+     MemTxResult *result, enum device_endian endian)
+ {
+     uint8_t *ptr;
++    uint8_t dsm_buf[2];
+     MemoryRegion *mr;
+     hwaddr l = 2;
+     hwaddr addr1;
+@@ -419,15 +441,17 @@ static inline void glue(address_space_stw_internal, SUFFIX)(ARG1_DECL,
+         ptr = qemu_map_ram_ptr(mr->ram_block, addr1);
+         switch (endian) {
+         case DEVICE_LITTLE_ENDIAN:
+-            stw_le_p(ptr, val);
++            stw_le_p(dsm_buf, val);
+             break;
+         case DEVICE_BIG_ENDIAN:
+-            stw_be_p(ptr, val);
++            stw_be_p(dsm_buf, val);
+             break;
+         default:
+-            stw_p(ptr, val);
++            stw_p(dsm_buf, val);
+             break;
+         }
++        address_space_dsm_memcpy_cached(true, ptr, dsm_buf,
++                                        sizeof(dsm_buf));
+         invalidate_and_set_dirty(mr, addr1, 2);
+         r = MEMTX_OK;
+     }
+@@ -466,6 +490,7 @@ static void glue(address_space_stq_internal, SUFFIX)(ARG1_DECL,
+     MemTxResult *result, enum device_endian endian)
+ {
+     uint8_t *ptr;
++    uint8_t dsm_buf[8];
+     MemoryRegion *mr;
+     hwaddr l = 8;
+     hwaddr addr1;
+@@ -483,15 +508,17 @@ static void glue(address_space_stq_internal, SUFFIX)(ARG1_DECL,
+         ptr = qemu_map_ram_ptr(mr->ram_block, addr1);
+         switch (endian) {
+         case DEVICE_LITTLE_ENDIAN:
+-            stq_le_p(ptr, val);
++            stq_le_p(dsm_buf, val);
+             break;
+         case DEVICE_BIG_ENDIAN:
+-            stq_be_p(ptr, val);
++            stq_be_p(dsm_buf, val);
+             break;
+         default:
+-            stq_p(ptr, val);
++            stq_p(dsm_buf, val);
+             break;
+         }
++        address_space_dsm_memcpy_cached(true, ptr, dsm_buf,
++                                        sizeof(dsm_buf));
+         invalidate_and_set_dirty(mr, addr1, 8);
+         r = MEMTX_OK;
+     }
+diff --git a/system/physmem.c b/system/physmem.c
+index 56301bb15d8ed455259686c19950d08f39e4d672..dd06ecb4d67ef9d19c687e8ea71f0e597f31e88c 100644
+--- a/system/physmem.c
++++ b/system/physmem.c
+@@ -42,6 +42,39 @@
+ #include "system/xen.h"
+ #include "system/kvm.h"
+ #include "linux-headers/linux/kvm.h"
++
++static bool gvm_dsm_active(void)
++{
++    MachineState *ms = MACHINE(qdev_get_machine());
++
++    return kvm_enabled() && ms && ms->local_cpus != ms->smp.cpus &&
++           !ms->shm_path;
++}
++
++int address_space_dsm_memcpy_cached(bool is_write, void *host_virt_addr,
++                                    void *buffer, hwaddr len)
++{
++    struct kvm_dsm_memcpy cpy;
++
++    if (!host_virt_addr || !buffer || !len) {
++        return 0;
++    }
++    if (!gvm_dsm_active()) {
++        if (is_write) {
++            memmove(host_virt_addr, buffer, len);
++        } else {
++            memmove(buffer, host_virt_addr, len);
++        }
++        return 0;
++    }
++
++    cpy.write = is_write;
++    cpy.host_virt_addr = (uintptr_t)host_virt_addr;
++    cpy.userspace_addr = (uintptr_t)buffer;
++    cpy.length = len;
++    return kvm_vm_ioctl(kvm_state, KVM_DSM_MEMCPY, &cpy);
++}
++
+ #include "system/tcg.h"
+ #include "system/qtest.h"
+ #include "qemu/timer.h"
+@@ -3015,27 +3048,25 @@ static MemTxResult flatview_write_continue_step(MemTxAttrs attrs,
+         uint8_t *ram_ptr = qemu_ram_ptr_length(mr->ram_block, mr_addr, l,
+                                                false, true);
+ 
+-#if 0
+-        /* DSM memcpy path disabled on the share-memory branch. */
+         int ret;
+         MachineState *ms = MACHINE(qdev_get_machine());
+         if (kvm_enabled() && ms->local_cpus != ms->smp.cpus && !ms->shm_path) {
+-                struct kvm_dsm_memcpy cpy = {
+-                    .write = true,
+-                    .host_virt_addr = (__u64)ram_ptr,
+-                    .userspace_addr = (__u64)buf,
+-                    .length = *l,
+-                };
+-                ret = kvm_vm_ioctl(kvm_state, KVM_DSM_MEMCPY, &cpy);
+-                if (ret < 0) {
+-                    fprintf(stderr, "KVM_DSM_MEMCPY failed %d\n", ret);
+-                }
+-            }
+-            else
+-#endif
+-            {
+-                memmove(ram_ptr, buf, *l);
++            struct kvm_dsm_memcpy cpy = {
++                .write = true,
++                .host_virt_addr = (uintptr_t)ram_ptr,
++                .userspace_addr = (uintptr_t)buf,
++                .length = *l,
++            };
++
++            ret = kvm_vm_ioctl(kvm_state, KVM_DSM_MEMCPY, &cpy);
++            if (ret < 0) {
++                error_report("KVM_DSM_MEMCPY write failed: %s",
++                             strerror(-ret));
++                return MEMTX_ERROR;
+             }
++        } else {
++            memmove(ram_ptr, buf, *l);
++        }
+         invalidate_and_set_dirty(mr, mr_addr, *l);
+ 
+         return MEMTX_OK;
+@@ -3128,27 +3159,25 @@ static MemTxResult flatview_read_continue_step(MemTxAttrs attrs, uint8_t *buf,
+         uint8_t *ram_ptr = qemu_ram_ptr_length(mr->ram_block, mr_addr, l,
+                                                false, false);
+ 
+-#if 0
+-        /* DSM memcpy path disabled on the share-memory branch. */
+         MachineState *ms = MACHINE(qdev_get_machine());
+         if (kvm_enabled() && ms->local_cpus != ms->smp.cpus && !ms->shm_path) {
+-                int ret;
+-                struct kvm_dsm_memcpy cpy = {
+-                    .write = false,
+-                    .host_virt_addr = (__u64)ram_ptr,
+-                    .userspace_addr = (__u64)buf,
+-                    .length = *l,
+-                };
+-                ret = kvm_vm_ioctl(kvm_state, KVM_DSM_MEMCPY, &cpy);
+-                if (ret < 0) {
+-                    fprintf(stderr, "KVM_DSM_MEMCPY failed %d\n", ret);
+-                }
+-            }
+-            else
+-#endif
+-            {
+-                memcpy(buf, ram_ptr, *l);
++            struct kvm_dsm_memcpy cpy = {
++                .write = false,
++                .host_virt_addr = (uintptr_t)ram_ptr,
++                .userspace_addr = (uintptr_t)buf,
++                .length = *l,
++            };
++            int ret;
++
++            ret = kvm_vm_ioctl(kvm_state, KVM_DSM_MEMCPY, &cpy);
++            if (ret < 0) {
++                error_report("KVM_DSM_MEMCPY read failed: %s",
++                             strerror(-ret));
++                return MEMTX_ERROR;
+             }
++        } else {
++            memcpy(buf, ram_ptr, *l);
++        }
+ 
+         return MEMTX_OK;
+     }
+@@ -3552,6 +3581,38 @@ void *address_space_map(AddressSpace *as,
+         return bounce->buffer;
+     }
+ 
++    /*
++     * DSM cannot expose QEMU RAM directly to asynchronous device DMA:
++     * the other node may own or invalidate the page while the device uses it.
++     * Reuse QEMU 10.1 multi-bounce buffers and move data through the DSM-aware
++     * flatview read/write path at map/unmap time.  This favors correctness over
++     * pinning performance for the minimal TCP DSM implementation.
++     */
++    if (gvm_dsm_active() && dsm_pin) {
++        BounceBuffer *bounce = g_malloc0(l + sizeof(BounceBuffer));
++
++        /*
++         * QEMU's generic bounce pool is capped at 4 KiB by default.  A
++         * virtio request commonly maps several device-write descriptors at
++         * once, so applying that global cap to DSM makes the second mapping
++         * fail.  ARM GVM uses an independent allocation for every DSM map;
++         * account these buffers for normal unmap handling, but do not impose
++         * the generic pool limit.
++         */
++        qatomic_add(&as->bounce_buffer_size, l);
++        bounce->magic = BOUNCE_BUFFER_MAGIC;
++        memory_region_ref(mr);
++        bounce->mr = mr;
++        bounce->addr = addr;
++        bounce->len = l;
++        if (!is_write) {
++            flatview_read(fv, addr, attrs, bounce->buffer, l);
++        }
++
++        *plen = l;
++        return bounce->buffer;
++    }
++
+     memory_region_ref(mr);
+     *plen = flatview_extend_translation(fv, addr, len, mr, xlat,
+                                         l, is_write, attrs);
+diff --git a/target/riscv/kvm/kvm-cpu.c b/target/riscv/kvm/kvm-cpu.c
+index 5c19062c19b6044e4dc6212ed981d45d7ab539dd..723f87a95afa36f2bf3855c4ff81153dc6ecbe6f 100644
+--- a/target/riscv/kvm/kvm-cpu.c
++++ b/target/riscv/kvm/kvm-cpu.c
+@@ -47,6 +47,7 @@
+ #include "migration/misc.h"
+ #include "system/runstate.h"
+ #include "hw/riscv/numa.h"
++#include "interrupt-router.h"
+ 
+ #define PR_RISCV_V_SET_CONTROL            69
+ #define PR_RISCV_V_VSTATE_CTRL_ON          2
+@@ -1744,6 +1745,8 @@ void kvm_riscv_reset_vcpu(RISCVCPU *cpu)
+ 
+ void kvm_riscv_set_irq(RISCVCPU *cpu, int irq, int level)
+ {
++    CPUState *cs = CPU(cpu);
++    MachineState *ms = MACHINE(qdev_get_machine());
+     int ret;
+     unsigned virq = level ? KVM_INTERRUPT_SET : KVM_INTERRUPT_UNSET;
+ 
+@@ -1752,7 +1755,26 @@ void kvm_riscv_set_irq(RISCVCPU *cpu, int irq, int level)
+         abort();
+     }
+ 
+-    ret = kvm_vcpu_ioctl(CPU(cpu), KVM_INTERRUPT, &virq);
++    if (!cs->local) {
++        ret = riscv_ext_irq_forwarding(cs->cpu_index, level);
++        if (ret < 0) {
++            error_report("failed to forward RISC-V external interrupt "
++                         "target-vcpu=%d level=%d: %s",
++                         cs->cpu_index, level, strerror(-ret));
++        }
++        return;
++    }
++
++    /*
++     * QEMU 0 owns the authoritative PLIC in a distributed VM.  Other QEMU
++     * processes still instantiate a shadow PLIC as part of the virt machine,
++     * but its output must not overwrite a level forwarded by QEMU 0.
++     */
++    if (ms->qemu_nums > 1 && ms->local_cpu_start_index != 0) {
++        return;
++    }
++
++    ret = kvm_vcpu_ioctl(cs, KVM_INTERRUPT, &virq);
+     if (ret < 0) {
+         perror("Set irq failed");
+         abort();

@@ -1,0 +1,241 @@
+From 29c93ddfbde3cfe3e71b2baa02608c493a8ce797 Mon Sep 17 00:00:00 2001
+From: syz <syz@local>
+Date: Mon, 28 Sep 2026 19:08:33 +0800
+Subject: [PATCH] riscv: order remote HSM startup across DSM nodes
+
+Carry the source DSM node and guest cycle sample in HSM router messages. Keep the source request blocked until the target vCPU publishes its ready IPI, providing the ordering required for reliable secondary CPU bring-up across hosts.
+---
+ interrupt-router.c        | 99 ++++++++++++++++++++++++++++++++++-----
+ linux-headers/linux/kvm.h |  5 +-
+ 2 files changed, 91 insertions(+), 13 deletions(-)
+
+diff --git a/interrupt-router.c b/interrupt-router.c
+index 4055e4dce..6a0a76116 100644
+--- a/interrupt-router.c
++++ b/interrupt-router.c
+@@ -52,9 +52,13 @@ QemuMutex io_forwarding_mutex;
+ static bool io_router_ready;
+ 
+ static uint8_t *riscv_ext_irq_levels;
++static uint64_t *riscv_ipi_send_counts;
+ static uint64_t riscv_ext_irq_send_count;
+ static uint64_t riscv_ext_irq_recv_count;
+ 
++#define RISCV_HSM_READY_TIMEOUT_US (5 * G_USEC_PER_SEC)
++#define RISCV_HSM_READY_POLL_US    1000
++
+ 
+ int parse_cluster_iplist(const char *cluster_iplist)
+ {
+@@ -298,18 +302,33 @@ static void *io_router_loop(void *arg)
+                 }
+                 break;
+             case RISCV_HSM_START:
++            {
++                CPUState *target_cpu;
++                uint64_t ipi_count_before = 0;
++                bool target_ready = false;
++
+                 riscv_hsm.vcpu_id = cpu_index;
+                 riscv_hsm.target_vcpu_id = qemu_get_be32(req_file);
++                riscv_hsm.source_dsm_id = qemu_get_be32(req_file);
++                riscv_hsm.pad = 0;
+                 riscv_hsm.start_addr = qemu_get_be64(req_file);
+                 riscv_hsm.opaque = qemu_get_be64(req_file);
+-                riscv_hsm.time_delta = qemu_get_be64(req_file);
+-                printf("RISC-V HSM start source=%u target=%u start=0x%" PRIx64
+-                       " opaque=0x%" PRIx64 " time_delta=%" PRId64 "\n",
++                riscv_hsm.guest_cycles = qemu_get_be64(req_file);
++                printf("RISC-V HSM start source=%u target=%u source_node=%u "
++                       "start=0x%" PRIx64 " opaque=0x%" PRIx64
++                       " guest_cycles=%" PRIu64 "\n",
+                        riscv_hsm.vcpu_id, riscv_hsm.target_vcpu_id,
++                       riscv_hsm.source_dsm_id,
+                        (uint64_t)riscv_hsm.start_addr,
+                        (uint64_t)riscv_hsm.opaque,
+-                       (int64_t)riscv_hsm.time_delta);
++                       (uint64_t)riscv_hsm.guest_cycles);
+                 fflush(stdout);
++                target_cpu = qemu_get_cpu(riscv_hsm.target_vcpu_id);
++                if (target_cpu && riscv_ipi_send_counts) {
++                    ipi_count_before = __atomic_load_n(
++                        &riscv_ipi_send_counts[riscv_hsm.target_vcpu_id],
++                        __ATOMIC_ACQUIRE);
++                }
+                 ret = kvm_riscv_dsm_hsm_start_handle(&riscv_hsm);
+                 printf("RISC-V HSM start ioctl ret=%d\n", ret);
+                 fflush(stdout);
+@@ -317,16 +336,46 @@ static void *io_router_loop(void *arg)
+                     printf("KVM DSM RISC-V HSM start fail");
+                     fflush(stdout);
+                 } else {
+-                    CPUState *target_cpu = qemu_get_cpu(riscv_hsm.target_vcpu_id);
+-
+                     printf("RISC-V HSM start target_cpu=%p\n", target_cpu);
+                     fflush(stdout);
+                     if (target_cpu) {
++                        int64_t deadline;
++
+                         cpu_resume(target_cpu);
+                         qemu_cpu_kick(target_cpu);
++
++                        /*
++                         * Linux publishes cpu_online() and completes the CPU-up
++                         * handshake before sending the wakeup IPI to the boot
++                         * CPU. Keep the source HSM call blocked until that IPI
++                         * has crossed the router. This supplies the ordering a
++                         * coherent interconnect normally gives between the
++                         * secondary's memory stores and its completion IPI.
++                         */
++                        deadline = g_get_monotonic_time() +
++                                   RISCV_HSM_READY_TIMEOUT_US;
++                        while (g_get_monotonic_time() < deadline) {
++                            uint64_t ipi_count = __atomic_load_n(
++                                &riscv_ipi_send_counts[
++                                    riscv_hsm.target_vcpu_id],
++                                __ATOMIC_ACQUIRE);
++
++                            if (ipi_count != ipi_count_before) {
++                                target_ready = true;
++                                break;
++                            }
++                            g_usleep(RISCV_HSM_READY_POLL_US);
++                        }
+                     }
+                 }
++                printf("RISC-V HSM start ready target=%u ready=%u\n",
++                       riscv_hsm.target_vcpu_id, target_ready);
++                fflush(stdout);
++                qemu_put_sbe32(rsp_file, ret);
++                qemu_put_be32(rsp_file, target_ready);
++                qemu_fflush(rsp_file);
+                 break;
++            }
+             case RISCV_EXT_IRQ: {
+                 uint32_t level = qemu_get_be32(req_file);
+                 uint64_t recv_count;
+@@ -831,6 +880,8 @@ void disconnect_io_router(void)
+     g_free(router_hosts);
+     g_free(riscv_ext_irq_levels);
+     riscv_ext_irq_levels = NULL;
++    g_free(riscv_ipi_send_counts);
++    riscv_ipi_send_counts = NULL;
+ }
+ 
+ void start_io_router(void)
+@@ -858,6 +909,7 @@ void start_io_router(void)
+     listen_req_files = (QEMUFile **)g_malloc0(size);
+     listen_rsp_files = (QEMUFile **)g_malloc0(size);
+     riscv_ext_irq_levels = g_new0(uint8_t, ms->smp.cpus);
++    riscv_ipi_send_counts = g_new0(uint64_t, ms->smp.cpus);
+ 
+ 
+     qemu_thread_create(&(router.thread), "io-router-listener", qemu_io_router_thread_run,
+@@ -1084,6 +1136,7 @@ static bool riscv_ipi_targets_qemu(const struct kvm_dsm_riscv_ipi *ipi,
+ void riscv_ipi_forwarding(const struct kvm_dsm_riscv_ipi *ipi)
+ {
+     MachineState *ms = MACHINE(qdev_get_machine());
++    bool forwarded = false;
+ 
+     qemu_mutex_lock(&io_forwarding_mutex);
+ 
+@@ -1110,11 +1163,19 @@ void riscv_ipi_forwarding(const struct kvm_dsm_riscv_ipi *ipi)
+             if (err) {
+                 printf("RISC-V IPI forward target_qemu=%d err=%d\n", i, err);
+                 fflush(stdout);
++            } else {
++                forwarded = true;
+             }
+         }
+     }
+ 
+     qemu_mutex_unlock(&io_forwarding_mutex);
++
++    if (forwarded && riscv_ipi_send_counts &&
++        ipi->vcpu_id < ms->smp.cpus) {
++        __atomic_add_fetch(&riscv_ipi_send_counts[ipi->vcpu_id], 1,
++                           __ATOMIC_RELEASE);
++    }
+ }
+ 
+ void riscv_hsm_start_forwarding(const struct kvm_dsm_riscv_hsm *hsm)
+@@ -1123,13 +1184,15 @@ void riscv_hsm_start_forwarding(const struct kvm_dsm_riscv_hsm *hsm)
+     int target_qemu = hsm->target_vcpu_id / ms->local_cpus;
+     int local_qemu = ms->local_cpu_start_index / ms->local_cpus;
+     QEMUFile *io_connect_file;
++    QEMUFile *io_connect_return_file;
+ 
+     printf("RISC-V HSM forward source=%u target=%u target_qemu=%d local_qemu=%d "
+-           "start=0x%" PRIx64 " opaque=0x%" PRIx64 " time_delta=%" PRId64
+-           "\n",
++           "source_node=%u start=0x%" PRIx64 " opaque=0x%" PRIx64
++           " guest_cycles=%" PRIu64 "\n",
+            hsm->vcpu_id, hsm->target_vcpu_id, target_qemu, local_qemu,
++           hsm->source_dsm_id,
+            (uint64_t)hsm->start_addr, (uint64_t)hsm->opaque,
+-           (int64_t)hsm->time_delta);
++           (uint64_t)hsm->guest_cycles);
+     fflush(stdout);
+ 
+     if (target_qemu == local_qemu) {
+@@ -1139,24 +1202,36 @@ void riscv_hsm_start_forwarding(const struct kvm_dsm_riscv_hsm *hsm)
+     qemu_mutex_lock(&io_forwarding_mutex);
+ 
+     io_connect_file = req_files[target_qemu];
+-    if (io_connect_file) {
++    io_connect_return_file = rsp_files[target_qemu];
++    if (io_connect_file && io_connect_return_file) {
+         int err;
++        int ack_ret;
++        uint32_t target_ready;
+ 
+         printf("RISC-V HSM forward send target_qemu=%d\n", target_qemu);
+         fflush(stdout);
+         qemu_put_be16(io_connect_file, RISCV_HSM_START);
+         qemu_put_sbe32(io_connect_file, hsm->vcpu_id);
+         qemu_put_be32(io_connect_file, hsm->target_vcpu_id);
++        qemu_put_be32(io_connect_file, hsm->source_dsm_id);
+         qemu_put_be64(io_connect_file, hsm->start_addr);
+         qemu_put_be64(io_connect_file, hsm->opaque);
+-        qemu_put_be64(io_connect_file, hsm->time_delta);
++        qemu_put_be64(io_connect_file, hsm->guest_cycles);
+         qemu_fflush(io_connect_file);
+         err = qemu_file_get_error(io_connect_file);
+         printf("RISC-V HSM forward flushed target_qemu=%d err=%d\n",
+                target_qemu, err);
+         fflush(stdout);
++        if (!err) {
++            ack_ret = qemu_get_sbe32(io_connect_return_file);
++            target_ready = qemu_get_be32(io_connect_return_file);
++            err = qemu_file_get_error(io_connect_return_file);
++            printf("RISC-V HSM forward ack target_qemu=%d ret=%d ready=%u "
++                   "err=%d\n", target_qemu, ack_ret, target_ready, err);
++            fflush(stdout);
++        }
+     } else {
+-        printf("RISC-V HSM forward missing req_file target_qemu=%d\n",
++        printf("RISC-V HSM forward missing channel target_qemu=%d\n",
+                target_qemu);
+         fflush(stdout);
+     }
+diff --git a/linux-headers/linux/kvm.h b/linux-headers/linux/kvm.h
+index 25cbd5d8a..90fcc23db 100644
+--- a/linux-headers/linux/kvm.h
++++ b/linux-headers/linux/kvm.h
+@@ -206,9 +206,12 @@ struct kvm_dsm_riscv_ipi {
+ struct kvm_dsm_riscv_hsm {
+ 	__u32 vcpu_id;
+ 	__u32 target_vcpu_id;
++	__u32 source_dsm_id;
++	__u32 pad;
+ 	__u64 start_addr;
+ 	__u64 opaque;
+-	__u64 time_delta;
++	/* Guest counter value sampled by the source host. */
++	__u64 guest_cycles;
+ };
+ 
+ /*
+-- 
+2.43.0
+

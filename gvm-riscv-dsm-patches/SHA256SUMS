@@ -1,0 +1,11 @@
+71d7d70cecab198ef5a87d9eab4a2190b3b4e17a3396cb01e6e107adb6a1b3af  0001-qemu-riscv-enable-minimal-kvm-dsm.patch
+56aa0de907668bb5484d2cc66c4fcb0700b82dfffe749df2af5af904534de057  0002-qemu-riscv-forward-plic-external-irqs.patch
+d150337ac55167f7cbc4948e0bd1c029a015d7b63cbf0671cbc39d3b32eb8aea  0003-qemu-fix-remote-vcpu-shutdown.patch
+0e3284377704016990878903a308edd471580a9cc1543d0b453fa9652bc72da3  0004-riscv-order-remote-HSM-startup-across-DSM-nodes.patch
+3b691b22d6a04e2c63061f30b8d26048dc13d891ab7a9633a212a327b25c72fc  two-node-scripts/gvm-dsm-kvm.modules-load.conf
+2bf5ffb6dd9e62827e5c318ebd2c9c1ced2b87e0199da643fcac2129ce942ee5  two-node-scripts/start-baseline-4vcpu.sh
+1603bbfb02660a25ddfd2212b3a2f11032d0b0063d8fcfe12d9577ae5a293ca0  two-node-scripts/start-common.sh
+7f9cbe1103cbc8c04e51e02ea16fa7c5d10da130176b3caa349bfd0890a57edf  two-node-scripts/start-dsm-node0.sh
+2e6f4cd7d9131bef5f2659e7e2ac07d8f7714b51e915191ac00169c5967278bf  two-node-scripts/start-dsm-node1.sh
+41c1bc2f9f6d6d4fbb3508d435bf7815c27d13a3004655f946b3e87a7035c271  two-node-scripts/start-dsm-quick-node0.sh
+f9fd264f58079cb6fe07032cc4cf9a2239755665eb1c72cd3eead744b4d427c5  two-node-scripts/start-dsm-quick-node1.sh
