@@ -2226,6 +2226,7 @@ static void qemu_rdma_cleanup(RDMAContext *rdma)
             rdma_delete_block(rdma, &rdma->local_ram_blocks.block[0]);
         }
     }
+    g_clear_pointer(&rdma->blockmap, g_hash_table_unref);
 
     if (rdma->qp) {
         rdma_destroy_qp(rdma->cm_id);
@@ -4041,9 +4042,9 @@ QEMUFile * qemu_rdma_build_incoming_file(struct router_address *addr)
     }
     printf("RDMA accept on %s:%s\n", addr->host, addr->port);
 
-    f = qemu_fopen_rdma(rdma, "rb");
+    f = rdma_new_input(rdma);
     if (f == NULL) {
-        printf("qemu_fopen_rdma fail on %s:%s\n", addr->host, addr->port);
+        printf("rdma_new_input fail on %s:%s\n", addr->host, addr->port);
         qemu_rdma_cleanup(rdma);
         return NULL;
     }
@@ -4063,21 +4064,32 @@ QEMUFile * qemu_rdma_build_outcoming_file(struct router_address *addr)
         rdma->current_chunk = -1;
         rdma->port = atoi(addr->port);
         rdma->host = g_strdup(addr->host);
-        qemu_rdma_source_init(rdma, &local_err, true);
-        ret = qemu_rdma_connect(rdma, &local_err);
+        ret = qemu_rdma_source_init(rdma, true, &local_err);
+        if (ret == 0) {
+            ret = qemu_rdma_connect(rdma, false, &local_err);
+        }
         if (ret == 0) {
             break;
         }
-        printf("RDMA connect to %s:%s fail, retrying...\n", addr->host, addr->port);
+        if (local_err) {
+            printf("RDMA connect to %s:%s fail (%s), retrying...\n",
+                   addr->host, addr->port, error_get_pretty(local_err));
+            error_free(local_err);
+            local_err = NULL;
+        } else {
+            printf("RDMA connect to %s:%s fail, retrying...\n",
+                   addr->host, addr->port);
+        }
+        qemu_rdma_cleanup(rdma);
         g_free(rdma);
         sleep(1);
     }
 
     printf("RDMA connect to %s:%s success\n", addr->host, addr->port);
 
-    f = qemu_fopen_rdma(rdma, "wb");
+    f = rdma_new_output(rdma);
     if (f == NULL) {
-        printf("qemu_fopen_rdma fail on %s:%s\n", addr->host, addr->port);
+        printf("rdma_new_output fail on %s:%s\n", addr->host, addr->port);
         qemu_rdma_cleanup(rdma);
         return NULL;
     }

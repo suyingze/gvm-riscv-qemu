@@ -12,7 +12,10 @@ extern QemuMutex io_forwarding_mutex;
 extern int pr_debug_log;
 
 int parse_cluster_iplist(const char *cluster_iplist);
+int parse_dsm_cluster_iplist(const char *cluster_iplist);
+int parse_io_router_backend(const char *backend);
 char **get_cluster_iplist(uint32_t *len);
+char **get_dsm_cluster_iplist(uint32_t *len);
 
 
 typedef struct {

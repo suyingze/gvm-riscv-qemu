@@ -20,18 +20,23 @@ SRST
 ERST
 
 DEF("local-cpu", HAS_ARG, QEMU_OPTION_local_cpu,
-    "-local-cpu [cpus=]n[,start=start][,iplist=\"ip1[ ip2]...\"]\n"
+    "-local-cpu [cpus=]n[,start=start][,iplist=\"ip1[ ip2]...\"]"
+    "[,dsm-iplist=\"ip1[ ip2]...\"][,router=tcp|rdma]\n"
     "                set the number of local CPUs to 'n' [default=1]\n"
     "                start= the start index of local CPUs\n"
-    "                iplist= ip of each node hosting the distributed VM\n",
+    "                iplist= QEMU IO-router IP list\n"
+    "                dsm-iplist= KVM DSM IP list [default=iplist]\n"
+    "                router= IO-router transport [default=tcp]\n",
         QEMU_ARCH_ALL)
 SRST
 ``-local-cpu [cpus=]n[,start=start][,iplist=\"ip1[ ip2]...\"]``
+``[,dsm-iplist=\"ip1[ ip2]...\"][,router=tcp|rdma]``
     Enable the distributed QEMU feature. CPUs are divided into two groups, local
     and remote respectively. CPUs from @var{start} to (@var{start} + @var{n} - 1)
-    are local, while others are remote. @var{iplist} is the IP of each node of the
-    distributed VM. Currently, the local CPU number on each node must be the same,
-    otherwise the guest would not start.
+    are local, while others are remote. @var{iplist} selects the QEMU IO-router
+    addresses. @var{dsm-iplist} optionally selects a separate address list for
+    the in-kernel KVM DSM transport. @var{router} selects TCP or RDMA for the
+    QEMU IO router. Currently, the local CPU number on each node must be the same.
 ERST
 
 

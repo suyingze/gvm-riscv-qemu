@@ -211,6 +211,7 @@ int local_cpus = -1;
 int smp_cpus = -1;
 int local_cpu_start_index = 0;
 const char *cluster_iplist = NULL;
+const char *dsm_cluster_iplist = NULL;
 
 static const struct {
     const char *driver;
@@ -253,6 +254,12 @@ static QemuOptsList qemu_local_cpu_opts = {
             .type = QEMU_OPT_NUMBER,
         }, {
             .name = "iplist",
+            .type = QEMU_OPT_STRING,
+        }, {
+            .name = "dsm-iplist",
+            .type = QEMU_OPT_STRING,
+        }, {
+            .name = "router",
             .type = QEMU_OPT_STRING,
         },
         { /*end of list */ }
@@ -2875,6 +2882,7 @@ static void qemu_init_distributed(MachineState *ms)
     ms->local_cpu_start_index = 0;
     ms->qemu_nums = 0;
     ms->cluster_iplist = NULL;
+    ms->dsm_cluster_iplist = NULL;
 
     smp_cpus = ms->smp.cpus;
     ms->shm_path = shm_path;
@@ -2886,6 +2894,7 @@ static void qemu_init_distributed(MachineState *ms)
     }
     ms->local_cpu_start_index = local_cpu_start_index;
     ms->cluster_iplist = cluster_iplist;
+    ms->dsm_cluster_iplist = dsm_cluster_iplist;
 
     if (local_cpus <= 0) {
         error_report("Number of local SMP CPUs requested (%d) must be positive",
@@ -3765,8 +3774,18 @@ void qemu_init(int argc, char **argv)
                 local_cpus = qemu_opt_get_number(opts, "cpus", 1);
                 local_cpu_start_index = qemu_opt_get_number(opts, "start", 0);
                 cluster_iplist = qemu_opt_get(opts, "iplist");
+                dsm_cluster_iplist = qemu_opt_get(opts, "dsm-iplist");
                 if (parse_cluster_iplist(cluster_iplist)) {
                     error_report("iplist parse failed");
+                    exit(1);
+                }
+                if (parse_dsm_cluster_iplist(dsm_cluster_iplist)) {
+                    error_report("dsm-iplist parse failed");
+                    exit(1);
+                }
+                if (parse_io_router_backend(qemu_opt_get(opts, "router"))) {
+                    error_report("router backend must be tcp or rdma, and "
+                                 "RDMA support must be compiled in");
                     exit(1);
                 }
                 break;

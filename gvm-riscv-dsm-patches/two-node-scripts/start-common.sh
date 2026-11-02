@@ -4,6 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 QEMU_PATH="${QEMU_PATH:-${HOME}/gvm-riscv-work/qemu-10.1.2-dsm/build/qemu-system-riscv64}"
+QEMU_DATA_DIR="${QEMU_DATA_DIR:-}"
 KERNEL_PATH="${KERNEL_PATH:-${HOME}/riscv/vmlinuz-6.17.0-35-generic}"
 INITRD_PATH="${INITRD_PATH:-${HOME}/riscv/initrd.img-6.17.0-35-generic}"
 ROOTFS_PATH="${ROOTFS_PATH:-${HOME}/riscv/ubuntu-24.04-server-cloudimg-riscv64.img}"
@@ -12,9 +13,16 @@ SEED_PATH="${SEED_PATH:-${HOME}/riscv/seed.img}"
 QEMU_MEM="${QEMU_MEM:-2048}"
 QEMU_SMP="${QEMU_SMP:-4}"
 CLUSTER_IPLIST="${CLUSTER_IPLIST:-172.31.255.1 172.31.255.2}"
+DSM_CLUSTER_IPLIST="${DSM_CLUSTER_IPLIST:-${CLUSTER_IPLIST}}"
+IO_ROUTER_BACKEND="${IO_ROUTER_BACKEND:-tcp}"
 DSM_REMOTE_CPUS="${DSM_REMOTE_CPUS:-2-3}"
 DSM_IRQ_CPUS="${DSM_IRQ_CPUS:-0-1}"
 GUEST_APPEND_EXTRA="${GUEST_APPEND_EXTRA:-}"
+
+if [[ "${IO_ROUTER_BACKEND}" != "tcp" && "${IO_ROUTER_BACKEND}" != "rdma" ]]; then
+    echo "invalid IO_ROUTER_BACKEND=${IO_ROUTER_BACKEND}; expected tcp or rdma" >&2
+    exit 1
+fi
 
 GUEST_APPEND_DEFAULT="root=LABEL=cloudimg-rootfs ro console=ttyS0 earlycon=sbi systemd.mask=plymouth-start.service systemd.mask=plymouth-quit.service systemd.mask=plymouth-quit-wait.service systemd.mask=systemd-networkd-wait-online.service module_blacklist=physmap isolcpus=${DSM_REMOTE_CPUS} irqaffinity=${DSM_IRQ_CPUS}"
 GUEST_APPEND="${GUEST_APPEND:-${GUEST_APPEND_DEFAULT}}"
@@ -48,3 +56,11 @@ qemu_args=(
     -device virtio-blk-pci,drive=cidata
     -drive "file=${SEED_PATH},format=raw,id=cidata,if=none,readonly=on,file.locking=off"
 )
+
+if [[ -n "${QEMU_DATA_DIR}" ]]; then
+    if [[ ! -d "${QEMU_DATA_DIR}" ]]; then
+        echo "missing QEMU_DATA_DIR=${QEMU_DATA_DIR}" >&2
+        exit 1
+    fi
+    qemu_args+=( -L "${QEMU_DATA_DIR}" )
+fi

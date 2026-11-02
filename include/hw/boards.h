@@ -451,6 +451,7 @@ struct MachineState {
     int local_cpu_start_index;
     int qemu_nums;
     const char *cluster_iplist;
+    const char *dsm_cluster_iplist;
 };
 
 

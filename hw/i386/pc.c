@@ -853,7 +853,7 @@ void pc_memory_init(PCMachineState *pcms,
     if (machine->local_cpus != machine->smp.cpus && !machine->shm_path) {
         if (kvm_enabled() && kvm_check_extension(kvm_state, KVM_CAP_X86_DSM)) {
             params.dsm_index = machine->local_cpu_start_index / machine->local_cpus;
-            params.cluster_iplist = (void *) get_cluster_iplist(&params.cluster_iplist_len);
+            params.cluster_iplist = (void *) get_dsm_cluster_iplist(&params.cluster_iplist_len);
             int ret = kvm_vm_ioctl(kvm_state, KVM_DSM_ENABLE, &params);
             if (ret < 0) {
                 error_report("Enable kernel DSM failed: %s", strerror(-ret));

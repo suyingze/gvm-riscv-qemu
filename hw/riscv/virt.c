@@ -1556,7 +1556,7 @@ static void virt_machine_init(MachineState *machine)
 
         params.dsm_id = machine->local_cpu_start_index /
                         machine->local_cpus;
-        cluster_iplist = get_cluster_iplist(&params.cluster_iplist_len);
+        cluster_iplist = get_dsm_cluster_iplist(&params.cluster_iplist_len);
         params.cluster_iplist = (uintptr_t)cluster_iplist;
 
         ret = kvm_vm_ioctl(kvm_state, KVM_DSM_ENABLE, &params);

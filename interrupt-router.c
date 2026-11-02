@@ -24,12 +24,6 @@
 #include "migration/rdma.h"
 
 #define ROUTER_BUFFER_SIZE 1024
-// #define ROUTER_CONNECTION_UNIX_SOCKET
-#define ROUTER_CONNECTION_TCP
-//#define ROUTER_CONNECTION_RDMA
-
-/* Unix socket */
-#define ROUTER_SOCKET_PREFIX "/home/binss/work/qemu-io-router-socket"
 
 /* TCP */
 #define ROUTER_HOST_LOCALHOST "127.0.0.1"
@@ -37,10 +31,16 @@
 #define ROUTER_MAX_INDEX 63
 #define CPU_INDEX_ANY -1
 
-/* RDMA */
-//#define ROUTER_RDMA_DEBUG
+typedef enum RouterBackend {
+    ROUTER_BACKEND_TCP,
+    ROUTER_BACKEND_RDMA,
+} RouterBackend;
+
+static RouterBackend router_backend = ROUTER_BACKEND_TCP;
 static char **router_hosts = NULL;
 static uint32_t router_hosts_num = 0;
+static char **dsm_hosts = NULL;
+static uint32_t dsm_hosts_num = 0;
 
 static QEMUFile **req_files = NULL;
 static QEMUFile **rsp_files = NULL;
@@ -60,45 +60,84 @@ static uint64_t riscv_ext_irq_recv_count;
 #define RISCV_HSM_READY_POLL_US    1000
 
 
+static int parse_iplist(const char *iplist, char ***hosts, uint32_t *hosts_num)
+{
+    GPtrArray *parsed;
+    g_auto(GStrv) tokens = NULL;
+
+    if (!iplist || !*iplist || !hosts || !hosts_num) {
+        return -EINVAL;
+    }
+
+    parsed = g_ptr_array_new_with_free_func(g_free);
+    tokens = g_strsplit_set(iplist, " \t\r\n", -1);
+    for (int i = 0; tokens[i]; i++) {
+        const char *token = tokens[i];
+
+        if (!*token) {
+            continue;
+        }
+        for (int j = 0; token[j]; j++) {
+            if (!g_ascii_isdigit(token[j]) && token[j] != '.') {
+                g_ptr_array_free(parsed, true);
+                return -EINVAL;
+            }
+        }
+        g_ptr_array_add(parsed, g_strdup(token));
+    }
+    if (!parsed->len) {
+        g_ptr_array_free(parsed, true);
+        return -EINVAL;
+    }
+
+    *hosts_num = parsed->len;
+    *hosts = (char **)g_ptr_array_free(parsed, false);
+    return 0;
+}
+
 int parse_cluster_iplist(const char *cluster_iplist)
 {
-    int ret = 0, ip_num = 0, i;
+    return parse_iplist(cluster_iplist, &router_hosts, &router_hosts_num);
+}
 
-    if (cluster_iplist == NULL) {
-        ret = -EINVAL;
-        goto out;
+int parse_dsm_cluster_iplist(const char *cluster_iplist)
+{
+    if (!cluster_iplist) {
+        return 0;
     }
+    return parse_iplist(cluster_iplist, &dsm_hosts, &dsm_hosts_num);
+}
 
-    for (i = 0; cluster_iplist[i] != '\0'; i++) {
-        if (isspace(cluster_iplist[i]))
-            ip_num++;
-        else if (!(isdigit(cluster_iplist[i]) || cluster_iplist[i] == '.')) {
-            ret = -EINVAL;
-            goto out;
-        }
+int parse_io_router_backend(const char *backend)
+{
+    if (!backend || !strcmp(backend, "tcp")) {
+        router_backend = ROUTER_BACKEND_TCP;
+        return 0;
     }
-    router_hosts_num = ++ip_num;
-
-    router_hosts = (char **)g_malloc0(sizeof(char *) * ip_num);
-
-    char *temp_iplist = (char *)g_malloc(strlen(cluster_iplist) + 1);
-    strcpy(temp_iplist, cluster_iplist);
-    char *parse_ip = strtok(temp_iplist, " ");
-    i = 0;
-    while (parse_ip != NULL) {
-        char *ip = (char *)g_malloc(20);
-        strcpy(ip, parse_ip);
-        router_hosts[i++] = ip;
-        parse_ip = strtok(NULL, " ");
+    if (!strcmp(backend, "rdma")) {
+#ifdef CONFIG_RDMA
+        router_backend = ROUTER_BACKEND_RDMA;
+        return 0;
+#else
+        return -ENOTSUP;
+#endif
     }
-    g_free(temp_iplist);
-
-out:
-    return ret;
+    return -EINVAL;
 }
 
 char **get_cluster_iplist(uint32_t *len)
 {
+    *len = router_hosts_num;
+    return router_hosts;
+}
+
+char **get_dsm_cluster_iplist(uint32_t *len)
+{
+    if (dsm_hosts) {
+        *len = dsm_hosts_num;
+        return dsm_hosts;
+    }
+
     *len = router_hosts_num;
     return router_hosts;
 }
@@ -510,7 +549,7 @@ static void *io_router_loop(void *arg)
     return NULL;
 }
 
-#ifdef ROUTER_CONNECTION_RDMA
+#ifdef CONFIG_RDMA
 /* TODO: Do real router address resolve */
 static int get_rdma_router_address(int target, int role, struct router_address *addr)
 {
@@ -652,9 +691,8 @@ static void connect_io_router_rdma(void)
     free(done_list);
 }
 
-#else /* ROUTER_CONNECTION_RDMA */
+#endif /* CONFIG_RDMA */
 
-#ifdef ROUTER_CONNECTION_TCP
 static int get_router_address(int target, struct router_address *addr)
 {
     if (addr == NULL) {
@@ -669,7 +707,6 @@ static int get_router_address(int target, struct router_address *addr)
     addr->target = target;
     return 0;
 }
-#endif
 
 static gboolean io_router_accept_connection(QIOChannel *ioc,
                                                  GIOCondition condition,
@@ -712,17 +749,6 @@ static void connect_io_router_single(int index)
 
     connect_addr = g_new0(SocketAddress, 1);
 
-#ifdef ROUTER_CONNECTION_UNIX_SOCKET
-    char sockpath[30];
-    sprintf(sockpath, "%s-%d", ROUTER_SOCKET_PREFIX, index);
-
-    connect_addr->type = SOCKET_ADDRESS_KIND_UNIX;
-    connect_addr->u.q_unix.data = g_new0(UnixSocketAddress, 1);
-    connect_addr->u.q_unix.data->path = g_strdup(sockpath);
-    printf("connect socket_path: %s\n", sockpath);
-#endif
-
-#ifdef ROUTER_CONNECTION_TCP
     int ret;
     struct router_address addr;
     memset(&addr, 0, sizeof(addr));
@@ -740,7 +766,6 @@ static void connect_io_router_single(int index)
         .ipv4 =true,
     };
     printf("connecting %s:%s\n", addr.host, addr.port);
-#endif
 
     channel = QIO_CHANNEL(qio_channel_socket_new());
     qio_channel_set_name(QIO_CHANNEL(channel), "io-send");
@@ -760,16 +785,19 @@ static void connect_io_router_single(int index)
     rsp_files[index] = qemu_file_get_return_path(req_files[index]);
     printf("connecting io router done\n");
 }
-#endif /* ROUTER_CONNECTION_RDMA */
 
 static void *qemu_io_router_thread_run(void *arg)
 {
     IORouter *router = arg;
     router->thread_id = qemu_get_thread_id();
 
-#ifdef ROUTER_CONNECTION_RDMA
-    qemu_io_router_thread_run_rdma();
-#else
+#ifdef CONFIG_RDMA
+    if (router_backend == ROUTER_BACKEND_RDMA) {
+        qemu_io_router_thread_run_rdma();
+        return NULL;
+    }
+#endif
+
     int ret;
     SocketAddress *listen_addr;
     QIOChannelSocket *lioc;
@@ -778,18 +806,6 @@ static void *qemu_io_router_thread_run(void *arg)
     MachineState *ms = MACHINE(qdev_get_machine());
     int index = ms->local_cpu_start_index / ms->local_cpus;
 
-#ifdef ROUTER_CONNECTION_UNIX_SOCKET
-    char sockpath[30];
-    sprintf(sockpath, "%s-%d", ROUTER_SOCKET_PREFIX, index);
-
-    listen_addr->type = SOCKET_ADDRESS_KIND_UNIX;
-    listen_addr->u.q_unix.data = g_new0(UnixSocketAddress, 1);
-    listen_addr->u.q_unix.data->path = g_strdup(sockpath);
-
-    printf("QEMU %d listen on Unix socket %s\n", index, sockpath);
-#endif
-
-#ifdef ROUTER_CONNECTION_TCP
     struct router_address addr;
     memset(&addr, 0, sizeof(addr));
 
@@ -806,7 +822,6 @@ static void *qemu_io_router_thread_run(void *arg)
         .ipv4 =true,
     };
     printf("QEMU %d listen on TCP socket %s:%s\n", index, addr.host, addr.port);
-#endif
 
     lioc = qio_channel_socket_new();
     qio_channel_set_name(QIO_CHANNEL(lioc), "io-router-listener-channel");
@@ -825,7 +840,6 @@ static void *qemu_io_router_thread_run(void *arg)
                           (GDestroyNotify)object_unref);
 
     qapi_free_SocketAddress(listen_addr);
-#endif
     return NULL;
 }
 
@@ -833,9 +847,14 @@ static void connect_io_router(void)
 {
     printf("connect_io_router...\n");
 
-#ifdef ROUTER_CONNECTION_RDMA
-    connect_io_router_rdma();
-#else
+#ifdef CONFIG_RDMA
+    if (router_backend == ROUTER_BACKEND_RDMA) {
+        connect_io_router_rdma();
+        printf("connect RDMA io router done\n");
+        return;
+    }
+#endif
+
     MachineState *ms = MACHINE(qdev_get_machine());
     int index = ms->local_cpu_start_index / ms->local_cpus;
 
@@ -845,7 +864,6 @@ static void connect_io_router(void)
             connect_io_router_single(i);
         }
     }
-#endif
     printf("connect_io_router done\n");
 
 }
@@ -873,11 +891,19 @@ void disconnect_io_router(void)
         }
         g_free(router_hosts[i]);
     }
+    for (i = 0; i < dsm_hosts_num; i++) {
+        g_free(dsm_hosts[i]);
+    }
     g_free(req_files);
     g_free(rsp_files);
     g_free(listen_req_files);
     g_free(listen_rsp_files);
     g_free(router_hosts);
+    g_free(dsm_hosts);
+    router_hosts = NULL;
+    router_hosts_num = 0;
+    dsm_hosts = NULL;
+    dsm_hosts_num = 0;
     g_free(riscv_ext_irq_levels);
     riscv_ext_irq_levels = NULL;
     g_free(riscv_ipi_send_counts);
@@ -902,6 +928,13 @@ void start_io_router(void)
         error_report("invalid number of cluster iplist");
         exit(1);
     }
+    if (dsm_hosts && dsm_hosts_num != ms->qemu_nums) {
+        error_report("invalid number of dsm-iplist entries");
+        exit(1);
+    }
+
+    info_report("QEMU IO router backend: %s",
+                router_backend == ROUTER_BACKEND_RDMA ? "RDMA" : "TCP");
 
     size = ms->qemu_nums * sizeof(QEMUFile *);
     req_files = (QEMUFile **)g_malloc0(size);
