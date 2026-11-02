@@ -865,6 +865,18 @@ static bool main_loop_should_exit(int *status)
     if (qemu_suspend_requested()) {
         qemu_system_suspend();
     }
+    /*
+     * qemu_system_killed() runs in a signal handler and therefore cannot
+     * take locks, wake the custom remote-vCPU condition, or write to the
+     * distributed I/O router.  Do both here, while shutdown_requested still
+     * contains HOST_SIGNAL so the woken remote-vCPU threads can observe it.
+     */
+    if (qemu_shutdown_requested_get() == SHUTDOWN_CAUSE_HOST_SIGNAL) {
+        if (is_main_qemu()) {
+            shutdown_forwarding();
+        }
+        wakeup_remote_cpu();
+    }
     request = qemu_shutdown_requested();
     if (request) {
         qemu_kill_report();
