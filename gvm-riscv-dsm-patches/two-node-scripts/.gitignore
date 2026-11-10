@@ -1,0 +1,3 @@
+current-run.env
+.current-run.env.*
+logs/
