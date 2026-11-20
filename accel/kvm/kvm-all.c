@@ -4633,6 +4633,24 @@ int kvm_riscv_dsm_hsm_start_handle(const struct kvm_dsm_riscv_hsm *hsm)
     return kvm_vm_ioctl(kvm_state, KVM_DSM_HSM_START, hsm);
 }
 
+int kvm_riscv_dsm_clock_get(struct kvm_dsm_riscv_clock *clock)
+{
+#if defined(TARGET_RISCV)
+    return kvm_vm_ioctl(kvm_state, KVM_DSM_CLOCK_GET, clock);
+#else
+    return -ENOSYS;
+#endif
+}
+
+int kvm_riscv_dsm_clock_sync(struct kvm_dsm_riscv_clock *clock)
+{
+#if defined(TARGET_RISCV)
+    return kvm_vm_ioctl(kvm_state, KVM_DSM_CLOCK_SYNC, clock);
+#else
+    return -ENOSYS;
+#endif
+}
+
 int kvm_riscv_dsm_ext_irq_handle(int target_vcpu_id, int level)
 {
 #if defined(TARGET_RISCV)

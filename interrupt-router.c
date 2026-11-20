@@ -5,6 +5,8 @@
 
 #include "qapi/error.h"
 #include "qemu/error-report.h"
+#include "qemu/host-utils.h"
+#include "qemu/timer.h"
 #include "migration/migration.h"
 #include "migration/qemu-file.h"
 
@@ -58,7 +60,14 @@ static uint64_t riscv_ext_irq_recv_count;
 
 #define RISCV_HSM_READY_TIMEOUT_US (5 * G_USEC_PER_SEC)
 #define RISCV_HSM_READY_POLL_US    1000
+#define RISCV_CLOCK_SYNC_INTERVAL_US (10 * G_USEC_PER_SEC)
+#define RISCV_CLOCK_SYNC_POLL_US     (100 * 1000)
+#define RISCV_CLOCK_SYNC_SAMPLES     5
 
+static QemuThread riscv_clock_sync_thread;
+static bool riscv_clock_sync_thread_started;
+
+static void *riscv_periodic_clock_sync_loop(void *opaque);
 
 static int parse_iplist(const char *iplist, char ***hosts, uint32_t *hosts_num)
 {
@@ -165,6 +174,7 @@ enum forward_type {
     RISCV_IPI,
     RISCV_HSM_START,
     RISCV_EXT_IRQ,
+    RISCV_CLOCK_SYNC,
 };
 
 enum rdma_role {
@@ -343,8 +353,14 @@ static void *io_router_loop(void *arg)
             case RISCV_HSM_START:
             {
                 CPUState *target_cpu;
+                uint64_t master_guest_cycles;
+                uint64_t source_frequency;
+                uint64_t rtt_ns;
+                uint64_t rtt_ticks;
+                uint32_t target_host_cycles_low;
                 uint64_t ipi_count_before = 0;
                 bool target_ready = false;
+                int clock_ret;
 
                 riscv_hsm.vcpu_id = cpu_index;
                 riscv_hsm.target_vcpu_id = qemu_get_be32(req_file);
@@ -363,6 +379,49 @@ static void *io_router_loop(void *arg)
                        (uint64_t)riscv_hsm.guest_cycles);
                 fflush(stdout);
                 target_cpu = qemu_get_cpu(riscv_hsm.target_vcpu_id);
+
+                /*
+                 * The HSM request carries a timer snapshot taken before the
+                 * request crossed the inter-QEMU router.  Re-read the master
+                 * Guest timer and compensate for half of the query RTT before
+                 * rebasing the target timer.  This mirrors the clock handoff
+                 * used by the x86 and Arm GiantVM ports.
+                 */
+                clock_ret = riscv_clock_sync_fetching(
+                    riscv_hsm.vcpu_id, &master_guest_cycles,
+                    &source_frequency, &rtt_ns,
+                    &target_host_cycles_low);
+                if (!clock_ret && source_frequency <= UINT32_MAX) {
+                    rtt_ticks = muldiv64(rtt_ns,
+                                         (uint32_t)source_frequency,
+                                         2 * NANOSECONDS_PER_SECOND);
+                    printf("RISC-V clock sync source_cpu=%u target_cpu=%u "
+                           "master_cycles=%" PRIu64
+                           " frequency=%" PRIu64 " rtt_ns=%" PRIu64
+                           " rtt_ticks=%" PRIu64 " adjusted=%" PRIu64
+                           "\n",
+                           riscv_hsm.vcpu_id, riscv_hsm.target_vcpu_id,
+                           master_guest_cycles, source_frequency, rtt_ns,
+                           rtt_ticks,
+                           master_guest_cycles + rtt_ticks);
+                    riscv_hsm.guest_cycles = master_guest_cycles + rtt_ticks;
+                    /*
+                     * The kernel synchronizes the remote HSM page before it
+                     * applies guest_cycles.  Preserve the target host counter
+                     * sampled with this estimate so the kernel can add that
+                     * local processing delay without changing the ABI size.
+                     */
+                    riscv_hsm.pad = target_host_cycles_low;
+                } else {
+                    if (!clock_ret && source_frequency > UINT32_MAX) {
+                        clock_ret = -EOVERFLOW;
+                    }
+                    printf("RISC-V clock sync unavailable ret=%d; "
+                           "using HSM snapshot=%" PRIu64 "\n",
+                           clock_ret, (uint64_t)riscv_hsm.guest_cycles);
+                }
+                fflush(stdout);
+
                 if (target_cpu && riscv_ipi_send_counts) {
                     ipi_count_before = __atomic_load_n(
                         &riscv_ipi_send_counts[riscv_hsm.target_vcpu_id],
@@ -412,6 +471,22 @@ static void *io_router_loop(void *arg)
                 fflush(stdout);
                 qemu_put_sbe32(rsp_file, ret);
                 qemu_put_be32(rsp_file, target_ready);
+                qemu_fflush(rsp_file);
+                break;
+            }
+            case RISCV_CLOCK_SYNC:
+            {
+                CPUState *clock_cpu = qemu_get_cpu(cpu_index);
+                struct kvm_dsm_riscv_clock clock = {};
+
+                if (!clock_cpu || !clock_cpu->local) {
+                    ret = -EINVAL;
+                } else {
+                    ret = kvm_riscv_dsm_clock_get(&clock);
+                }
+                qemu_put_sbe32(rsp_file, ret);
+                qemu_put_be64(rsp_file, clock.guest_cycles);
+                qemu_put_be64(rsp_file, clock.frequency);
                 qemu_fflush(rsp_file);
                 break;
             }
@@ -872,7 +947,11 @@ void disconnect_io_router(void)
 {
     MachineState *ms = MACHINE(qdev_get_machine());
 
-    io_router_ready = false;
+    qatomic_set(&io_router_ready, false);
+    if (riscv_clock_sync_thread_started) {
+        qemu_thread_join(&riscv_clock_sync_thread);
+        riscv_clock_sync_thread_started = false;
+    }
     if (ms->local_cpus == ms->smp.cpus) {
         return;
     }
@@ -919,7 +998,7 @@ void start_io_router(void)
     MachineState *ms = MACHINE(qdev_get_machine());
     qemu_mutex_init(&io_forwarding_mutex);
     qemu_mutex_init(&ipi_mutex);
-    io_router_ready = false;
+    qatomic_set(&io_router_ready, false);
     if (ms->local_cpus == ms->smp.cpus) {
         return;
     }
@@ -949,7 +1028,14 @@ void start_io_router(void)
                    &router, QEMU_THREAD_JOINABLE);
 
     connect_io_router();
-    io_router_ready = true;
+    qatomic_set(&io_router_ready, true);
+    if (ms->local_cpu_start_index) {
+        qemu_thread_create(&riscv_clock_sync_thread,
+                           "riscv-clock-sync",
+                           riscv_periodic_clock_sync_loop, NULL,
+                           QEMU_THREAD_JOINABLE);
+        riscv_clock_sync_thread_started = true;
+    }
 }
 
 /*
@@ -1272,6 +1358,133 @@ void riscv_hsm_start_forwarding(const struct kvm_dsm_riscv_hsm *hsm)
     qemu_mutex_unlock(&io_forwarding_mutex);
 }
 
+int riscv_clock_sync_fetching(uint32_t source_vcpu_id,
+                              uint64_t *guest_cycles,
+                              uint64_t *frequency, uint64_t *rtt_ns,
+                              uint32_t *target_host_cycles_low)
+{
+    QEMUFile *io_connect_file;
+    QEMUFile *io_connect_return_file;
+    int64_t start_ns;
+    int64_t end_ns;
+    int ret;
+    int err;
+
+    if (!guest_cycles || !frequency || !rtt_ns ||
+        !target_host_cycles_low) {
+        return -EINVAL;
+    }
+
+    qemu_mutex_lock(&io_forwarding_mutex);
+    io_connect_file = req_files[0];
+    io_connect_return_file = rsp_files[0];
+    if (!io_connect_file || !io_connect_return_file) {
+        ret = -ENOTCONN;
+        goto out_unlock;
+    }
+
+    start_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    qemu_put_be16(io_connect_file, RISCV_CLOCK_SYNC);
+    qemu_put_sbe32(io_connect_file, source_vcpu_id);
+    qemu_fflush(io_connect_file);
+    err = qemu_file_get_error(io_connect_file);
+    if (err) {
+        ret = err;
+        goto out_unlock;
+    }
+
+    ret = qemu_get_sbe32(io_connect_return_file);
+    *guest_cycles = qemu_get_be64(io_connect_return_file);
+    *frequency = qemu_get_be64(io_connect_return_file);
+    *target_host_cycles_low = (uint32_t)cpu_get_host_ticks();
+    end_ns = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+    err = qemu_file_get_error(io_connect_return_file);
+    if (err) {
+        ret = err;
+        goto out_unlock;
+    }
+
+    *rtt_ns = end_ns - start_ns;
+
+out_unlock:
+    qemu_mutex_unlock(&io_forwarding_mutex);
+    return ret;
+}
+
+static void *riscv_periodic_clock_sync_loop(void *opaque)
+{
+    uint64_t sequence = 0;
+
+    (void)opaque;
+    while (qatomic_read(&io_router_ready)) {
+        struct kvm_dsm_riscv_clock clock = {};
+        uint64_t best_guest_cycles = 0;
+        uint64_t best_frequency = 0;
+        uint64_t best_rtt_ns = UINT64_MAX;
+        uint32_t best_target_host_cycles_low = 0;
+        int ret = -EIO;
+
+        for (int64_t waited = 0;
+             waited < RISCV_CLOCK_SYNC_INTERVAL_US &&
+             qatomic_read(&io_router_ready);
+             waited += RISCV_CLOCK_SYNC_POLL_US) {
+            g_usleep(RISCV_CLOCK_SYNC_POLL_US);
+        }
+        if (!qatomic_read(&io_router_ready)) {
+            break;
+        }
+
+        /* Keep the lowest-RTT sample to minimize path-asymmetry error. */
+        for (int i = 0; i < RISCV_CLOCK_SYNC_SAMPLES; i++) {
+            uint64_t guest_cycles;
+            uint64_t frequency;
+            uint64_t rtt_ns;
+            uint32_t target_host_cycles_low;
+            int sample_ret;
+
+            sample_ret = riscv_clock_sync_fetching(
+                0, &guest_cycles, &frequency, &rtt_ns,
+                &target_host_cycles_low);
+            if (sample_ret) {
+                ret = sample_ret;
+                continue;
+            }
+            ret = 0;
+            if (rtt_ns < best_rtt_ns) {
+                best_guest_cycles = guest_cycles;
+                best_frequency = frequency;
+                best_rtt_ns = rtt_ns;
+                best_target_host_cycles_low = target_host_cycles_low;
+            }
+        }
+
+        if (best_rtt_ns == UINT64_MAX || best_frequency > UINT32_MAX) {
+            printf("RISC-V periodic clock sync query failed ret=%d "
+                   "frequency=%" PRIu64 "\n", ret, best_frequency);
+            fflush(stdout);
+            continue;
+        }
+
+        clock.guest_cycles = best_guest_cycles +
+            muldiv64(best_rtt_ns, (uint32_t)best_frequency,
+                     2 * NANOSECONDS_PER_SECOND);
+        clock.frequency = best_frequency;
+        clock.target_host_cycles_low = best_target_host_cycles_low;
+        ret = kvm_riscv_dsm_clock_sync(&clock);
+        sequence++;
+        printf("RISC-V periodic clock sync sequence=%" PRIu64
+               " ret=%d rtt_ns=%" PRIu64 " error_cycles=%" PRId64
+               " applied_cycles=%" PRIu64 " applied=%u\n",
+               sequence, ret, best_rtt_ns,
+               (int64_t)clock.error_cycles,
+               (uint64_t)clock.applied_cycles,
+               !!(clock.flags & KVM_DSM_RISCV_CLOCK_APPLIED));
+        fflush(stdout);
+    }
+
+    return NULL;
+}
+
 int riscv_ext_irq_forwarding(uint32_t target_vcpu_id, int level)
 {
     MachineState *ms = MACHINE(qdev_get_machine());
@@ -1282,7 +1495,7 @@ int riscv_ext_irq_forwarding(uint32_t target_vcpu_id, int level)
     int ret = 0;
 
     /* QEMU 0 owns the authoritative PLIC and all emulated devices. */
-    if (local_qemu != 0 || !io_router_ready) {
+    if (local_qemu != 0 || !qatomic_read(&io_router_ready)) {
         return 0;
     }
     if (target_vcpu_id >= ms->smp.cpus || target_qemu >= ms->qemu_nums ||

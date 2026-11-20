@@ -39,6 +39,10 @@ void special_interrupt_forwarding(int cpu_index, int mask);
 void startup_forwarding(int cpu_index, uint32_t val, uint32_t val2, uint32_t dest_id);
 void riscv_ipi_forwarding(const struct kvm_dsm_riscv_ipi *ipi);
 void riscv_hsm_start_forwarding(const struct kvm_dsm_riscv_hsm *hsm);
+int riscv_clock_sync_fetching(uint32_t source_vcpu_id,
+                              uint64_t *guest_cycles,
+                              uint64_t *frequency, uint64_t *rtt_ns,
+                              uint32_t *target_host_cycles_low);
 int riscv_ext_irq_forwarding(uint32_t target_vcpu_id, int level);
 void x2apic_forwarding(int cpu_index, __u64 data);
 void apic_base_forwarding(int cpu_index, bool host, uint32_t index, __u64 data);
