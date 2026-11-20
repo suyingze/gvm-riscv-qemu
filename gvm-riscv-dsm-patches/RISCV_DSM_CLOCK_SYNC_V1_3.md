@@ -18,12 +18,14 @@ The managed launch scripts now default to:
 
 ```text
 DSM_ISOLATE_REMOTE_CPUS=0
-irqaffinity=0-1
+DSM_PIN_IRQS_TO_LOCAL_CPUS=0
 ```
 
-This lets the Guest scheduler use CPU0-3.  Set
-`DSM_ISOLATE_REMOTE_CPUS=1` to reproduce the old
-`isolcpus=2-3 irqaffinity=0-1` setup for controlled experiments.
+This lets the Guest scheduler use CPU0-3 and leaves the kernel default IRQ
+affinity mask at all four vCPUs.  Set `DSM_ISOLATE_REMOTE_CPUS=1` and
+`DSM_PIN_IRQS_TO_LOCAL_CPUS=1` together to reproduce the old
+`isolcpus=2-3 irqaffinity=0-1` setup for controlled experiments.  The two
+switches can also be changed independently for ablation tests.
 
 Both the RDMA and TCP profiles select the clock-sync v1.3 QEMU by default and
 allow an explicit `DSM_QEMU_PATH_OVERRIDE`.
@@ -49,6 +51,15 @@ every non-isolated boot is warning-free.
 The only failed systemd unit in the interactive run was
 `fwupd-refresh.service`; the three main boot targets were active and no jobs
 remained queued.
+
+An additional run removed both `isolcpus` and `irqaffinity` while keeping all
+other variables unchanged.  It reached the login prompt in approximately
+4 minutes 54 seconds, completed cloud-init, reported `systemd` as `running`,
+and had no failed units or queued jobs.  The default IRQ mask was `f`; timer
+interrupts were distributed over CPU0-3, while the PLIC-backed virtio and
+serial interrupts remained on CPU0.  Four individually pinned `stress-ng`
+workers completed successfully, no kernel warning was detected, and both
+QEMU processes exited with status 0 after Guest poweroff.
 
 ## Validated artifacts
 
