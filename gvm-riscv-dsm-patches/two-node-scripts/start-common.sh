@@ -17,14 +17,23 @@ DSM_CLUSTER_IPLIST="${DSM_CLUSTER_IPLIST:-${CLUSTER_IPLIST}}"
 IO_ROUTER_BACKEND="${IO_ROUTER_BACKEND:-tcp}"
 DSM_REMOTE_CPUS="${DSM_REMOTE_CPUS:-2-3}"
 DSM_IRQ_CPUS="${DSM_IRQ_CPUS:-0-1}"
+DSM_ISOLATE_REMOTE_CPUS="${DSM_ISOLATE_REMOTE_CPUS:-0}"
 GUEST_APPEND_EXTRA="${GUEST_APPEND_EXTRA:-}"
 
 if [[ "${IO_ROUTER_BACKEND}" != "tcp" && "${IO_ROUTER_BACKEND}" != "rdma" ]]; then
     echo "invalid IO_ROUTER_BACKEND=${IO_ROUTER_BACKEND}; expected tcp or rdma" >&2
     exit 1
 fi
+if [[ "${DSM_ISOLATE_REMOTE_CPUS}" != "0" && "${DSM_ISOLATE_REMOTE_CPUS}" != "1" ]]; then
+    echo "invalid DSM_ISOLATE_REMOTE_CPUS=${DSM_ISOLATE_REMOTE_CPUS}; expected 0 or 1" >&2
+    exit 1
+fi
 
-GUEST_APPEND_DEFAULT="root=LABEL=cloudimg-rootfs ro console=ttyS0 earlycon=sbi systemd.mask=plymouth-start.service systemd.mask=plymouth-quit.service systemd.mask=plymouth-quit-wait.service systemd.mask=systemd-networkd-wait-online.service module_blacklist=physmap isolcpus=${DSM_REMOTE_CPUS} irqaffinity=${DSM_IRQ_CPUS}"
+GUEST_APPEND_DEFAULT="root=LABEL=cloudimg-rootfs ro console=ttyS0 earlycon=sbi systemd.mask=plymouth-start.service systemd.mask=plymouth-quit.service systemd.mask=plymouth-quit-wait.service systemd.mask=systemd-networkd-wait-online.service module_blacklist=physmap"
+if [[ "${DSM_ISOLATE_REMOTE_CPUS}" == "1" ]]; then
+    GUEST_APPEND_DEFAULT+=" isolcpus=${DSM_REMOTE_CPUS}"
+fi
+GUEST_APPEND_DEFAULT+=" irqaffinity=${DSM_IRQ_CPUS}"
 GUEST_APPEND="${GUEST_APPEND:-${GUEST_APPEND_DEFAULT}}"
 if [[ -n "${GUEST_APPEND_EXTRA}" ]]; then
     GUEST_APPEND+=" ${GUEST_APPEND_EXTRA}"
