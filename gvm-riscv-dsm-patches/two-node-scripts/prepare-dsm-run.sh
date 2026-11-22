@@ -153,6 +153,9 @@ fi
 
 echo "[4/6] Checking QEMU and guest artifacts"
 local_paths=("${QEMU_PATH}" "${KERNEL_PATH}" "${INITRD_PATH}" "${SEED_PATH}" "${BASE_ROOTFS}")
+if [[ -n "${TOOLS_PATH:-}" ]]; then
+    local_paths+=("${TOOLS_PATH}")
+fi
 for path in "${local_paths[@]}"; do
     if [[ ! -f "${path}" ]]; then
         echo "missing node0 file: ${path}" >&2
@@ -173,6 +176,10 @@ for path in "${QEMU_PATH}" "${KERNEL_PATH}" "${INITRD_PATH}" "${SEED_PATH}" "${B
         exit 1
     fi
 done
+if [[ -n "${TOOLS_PATH:-}" ]] && ! remote "test -f '$TOOLS_PATH'"; then
+    echo "missing node1 file: ${TOOLS_PATH}" >&2
+    exit 1
+fi
 if ! remote "test -d '$QEMU_DATA_DIR'"; then
     echo "missing node1 QEMU data directory: ${QEMU_DATA_DIR}" >&2
     exit 1
@@ -192,6 +199,9 @@ check_same_file QEMU "${QEMU_PATH}"
 check_same_file kernel "${KERNEL_PATH}"
 check_same_file initrd "${INITRD_PATH}"
 check_same_file seed "${SEED_PATH}"
+if [[ -n "${TOOLS_PATH:-}" ]]; then
+    check_same_file tools "${TOOLS_PATH}"
+fi
 
 if [[ "${CHECK_ONLY}" -eq 1 ]]; then
     echo "[5/6] Check-only mode: image creation skipped"
@@ -244,6 +254,7 @@ trap 'rm -f -- "${manifest_tmp:-}"' EXIT
     printf 'KERNEL_PATH=%q\n' "${KERNEL_PATH}"
     printf 'INITRD_PATH=%q\n' "${INITRD_PATH}"
     printf 'SEED_PATH=%q\n' "${SEED_PATH}"
+    printf 'TOOLS_PATH=%q\n' "${TOOLS_PATH:-}"
     printf 'ROOTFS_PATH=%q\n' "${ROOTFS_PATH}"
     printf 'INITIAL_SHA256=%q\n' "${initial_sha}"
     printf 'PREPARED_AT=%q\n' "$(date --iso-8601=seconds)"

@@ -9,6 +9,7 @@ KERNEL_PATH="${KERNEL_PATH:-${HOME}/riscv/vmlinuz-6.17.0-35-generic}"
 INITRD_PATH="${INITRD_PATH:-${HOME}/riscv/initrd.img-6.17.0-35-generic}"
 ROOTFS_PATH="${ROOTFS_PATH:-${HOME}/riscv/ubuntu-24.04-server-cloudimg-riscv64.img}"
 SEED_PATH="${SEED_PATH:-${HOME}/riscv/seed.img}"
+TOOLS_PATH="${TOOLS_PATH:-}"
 
 QEMU_MEM="${QEMU_MEM:-2048}"
 QEMU_SMP="${QEMU_SMP:-4}"
@@ -57,6 +58,10 @@ for f in "${KERNEL_PATH}" "${INITRD_PATH}" "${ROOTFS_PATH}" "${SEED_PATH}"; do
         exit 1
     fi
 done
+if [[ -n "${TOOLS_PATH}" && ! -f "${TOOLS_PATH}" ]]; then
+    echo "missing file: ${TOOLS_PATH}" >&2
+    exit 1
+fi
 
 qemu_args=(
     -machine virt,accel=kvm
@@ -72,6 +77,13 @@ qemu_args=(
     -device virtio-blk-pci,drive=cidata
     -drive "file=${SEED_PATH},format=raw,id=cidata,if=none,readonly=on,file.locking=off"
 )
+
+if [[ -n "${TOOLS_PATH}" ]]; then
+    qemu_args+=(
+        -device virtio-blk-pci,drive=tools
+        -drive "file=${TOOLS_PATH},format=raw,id=tools,if=none,readonly=on,file.locking=off"
+    )
+fi
 
 if [[ -n "${QEMU_DATA_DIR}" ]]; then
     if [[ ! -d "${QEMU_DATA_DIR}" ]]; then

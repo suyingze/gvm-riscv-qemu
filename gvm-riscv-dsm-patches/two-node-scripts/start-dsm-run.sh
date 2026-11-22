@@ -31,6 +31,7 @@ fi
 
 # shellcheck source=/dev/null
 source "${RUN_ENV}"
+TOOLS_PATH="${TOOLS_PATH:-}"
 
 required_vars=(
     RUN_ID PROFILE_NAME TRANSPORT EXPECTED_KERNEL NODE0_DATA_IP NODE1_DATA_IP
@@ -72,6 +73,10 @@ for path in "${QEMU_PATH}" "${KERNEL_PATH}" "${INITRD_PATH}" "${SEED_PATH}" "${R
         exit 1
     fi
 done
+if [[ -n "${TOOLS_PATH}" && ! -f "${TOOLS_PATH}" ]]; then
+    echo "missing file: ${TOOLS_PATH}" >&2
+    exit 1
+fi
 if [[ ! -d "${QEMU_DATA_DIR}" ]]; then
     echo "missing QEMU data directory: ${QEMU_DATA_DIR}" >&2
     exit 1
@@ -121,6 +126,7 @@ DMESG_AFTER="${LOG_DIR}/node${NODE_ID}-dmesg-after.log"
     echo "cluster_iplist=${CLUSTER_IPLIST}"
     echo "dsm_cluster_iplist=${DSM_CLUSTER_IPLIST}"
     echo "io_router_backend=${IO_ROUTER_BACKEND}"
+    echo "tools_path=${TOOLS_PATH:-none}"
     if [[ "${TRANSPORT}" == "rdma" ]]; then
         rdma link show "${RDMA_DEVICE}/1"
     fi
@@ -130,7 +136,7 @@ DMESG_AFTER="${LOG_DIR}/node${NODE_ID}-dmesg-after.log"
 mv -- "${ROOTFS_PATH}.prepared" "${ROOTFS_PATH}.started"
 touch -- "${ROOTFS_PATH}.mode-${MODE}"
 
-export QEMU_PATH QEMU_DATA_DIR KERNEL_PATH INITRD_PATH SEED_PATH ROOTFS_PATH
+export QEMU_PATH QEMU_DATA_DIR KERNEL_PATH INITRD_PATH SEED_PATH TOOLS_PATH ROOTFS_PATH
 export CLUSTER_IPLIST DSM_CLUSTER_IPLIST IO_ROUTER_BACKEND
 unset GUEST_APPEND GUEST_APPEND_EXTRA || true
 
